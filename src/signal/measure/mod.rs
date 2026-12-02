@@ -8,11 +8,15 @@
 //!
 //! Both are driven block by block from an audio callback, do no I/O and don't allocate while
 //! processing, so any audio host can run them. `signal::playback` runs them on `audio-host`.
+//!
+//! [`clipping_channels`] tells which inputs of a recording were too loud.
 
+pub use clipping::{CLIPPING_LEVEL_DB, clipping_channels};
 pub use live::{LiveConfig, LiveReader, LiveSnapshot, LiveWriter, live_channel};
 pub use noise::{NoiseControls, NoiseSource, NoiseSourceConfig, NoiseSourceError};
 pub use sequence::{RecordError, Sequence, SequenceConfig, Step};
 
+mod clipping;
 mod live;
 mod noise;
 mod sequence;
