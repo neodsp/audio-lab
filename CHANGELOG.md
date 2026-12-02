@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tell when to choose which of these.
   Before a measurement, a play button per speaker tells which is which, meters show the level of
   every input, and a test tells whether the loopback's cable works.
+  On Linux it uses PipeWire if it runs, else ALSA.
 - `dsp::energy_decay_curve`: the Schroeder energy decay curve of an impulse response. It stops
   where the decay meets the noise floor, so the noise doesn't flatten the end of the curve.
   By default the stopping point is found with Lundeby's iterative method, which also subtracts
@@ -61,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `signal::playback` opens all channels of a device that can't open fewer, as with PipeWire.
 - Frequency plots on a log axis draw magnitudes at points evenly spaced on the axis, with an
   interpolation that doesn't overshoot, so the low end looks as smooth as the top. They start
   zoomed to the data instead of adding margins.
