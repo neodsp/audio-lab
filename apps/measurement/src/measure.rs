@@ -345,6 +345,17 @@ pub struct Response {
     pub room: Option<RoomAcoustics>,
 }
 
+/// The peak level in dBFS from which a recording counts as clipping.
+pub const CLIPPING_LEVEL_DB: f64 = -0.1;
+
+impl Response {
+    /// Whether its recording clips. Never for a response without a recording of its own, like
+    /// an average or an imported impulse response.
+    pub fn clips(&self) -> bool {
+        self.peak_db.is_some_and(|peak| peak >= CLIPPING_LEVEL_DB)
+    }
+}
+
 pub struct Outcome {
     pub responses: Vec<Response>,
     /// Problems with single responses, e.g. clipping.
@@ -682,6 +693,30 @@ impl Lcg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_response_clips_from_the_clipping_level() {
+        let settings = {
+            let mut settings = Settings {
+                simulated: true,
+                ..Default::default()
+            };
+            settings.sync_channels(SIMULATED_CHANNELS, SIMULATED_CHANNELS);
+            settings
+        };
+        let outcome = run(&settings.request(), &AtomicBool::new(false)).unwrap();
+        let mut response = outcome.responses[0].clone();
+        assert!(!response.clips());
+        for (peak_db, clips) in [
+            (Some(0.0), true),
+            (Some(CLIPPING_LEVEL_DB), true),
+            (Some(CLIPPING_LEVEL_DB - 0.01), false),
+            (None, false),
+        ] {
+            response.peak_db = peak_db;
+            assert_eq!(response.clips(), clips, "{peak_db:?}");
+        }
+    }
 
     #[test]
     fn simulated_measurement_finds_every_response() {

@@ -2720,7 +2720,7 @@ impl MeasurementApp {
             // what the mics hear
             .children(run.group.measurements.iter().enumerate().map(|(index, m)| {
                 let peak = m.response.peak_db.unwrap_or(f64::NEG_INFINITY);
-                let clipping = peak >= -0.1;
+                let clipping = m.response.clips();
                 let delay = delays.and_then(|delays| delays.get(index));
                 h_flex()
                     .gap_2()
@@ -3071,6 +3071,24 @@ impl MeasurementApp {
                     })
                     .child(m.name.clone()),
             )
+            .when(m.response.clips(), |this| {
+                this.child(
+                    div()
+                        .id(("clipping", id))
+                        .flex_shrink_0()
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(
+                                "The recording clips, lower the level or the input gain",
+                            )
+                            .build(window, cx)
+                        })
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .xsmall()
+                                .text_color(palette::warning(cx)),
+                        ),
+                )
+            })
             .child(trailing(
                 info_button(
                     ("measurement-info", id),
@@ -3930,7 +3948,8 @@ fn details(response: &Response) -> Vec<SharedString> {
         lines.push("Measured live, with pink noise".into());
     }
     if let Some(peak_db) = response.peak_db {
-        lines.push(format!("Recording peak: {peak_db:.1} dBFS").into());
+        let clipping = if response.clips() { ", clipping" } else { "" };
+        lines.push(format!("Recording peak: {peak_db:.1} dBFS{clipping}").into());
     }
     // power and dB averages have no impulse response of their own
     if response.origin.has_phase() {
