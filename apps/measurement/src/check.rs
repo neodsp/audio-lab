@@ -31,8 +31,8 @@ const FADE: Duration = Duration::from_millis(20);
 const CABLE_TAIL_SECONDS: f64 = 0.6;
 /// How long a meter holds its peak.
 const HOLD: Duration = Duration::from_secs(3);
-/// Below this peak level, a mic is too quiet or not the right one.
-const LOW_DB: f64 = -40.0;
+/// Below this peak level, a mic is quieter than it could be, or not the right one.
+const LOW_DB: f64 = -20.0;
 /// Above this peak level, there is little headroom.
 const HOT_DB: f64 = -6.0;
 /// What a meter shows for silence.
@@ -706,8 +706,8 @@ mod tests {
     fn levels_are_rated() {
         for (db, rating) in [
             (SILENCE_DB, Rating::Low),
-            (-40.1, Rating::Low),
-            (-40.0, Rating::Good),
+            (-20.1, Rating::Low),
+            (-20.0, Rating::Good),
             (-6.0, Rating::Good),
             (-5.9, Rating::Hot),
             (-0.2, Rating::Hot),

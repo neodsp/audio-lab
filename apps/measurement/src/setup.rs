@@ -1337,8 +1337,8 @@ fn levels_info(cx: &App) -> impl IntoElement {
             ),
             (
                 "Colors",
-                "Gray: below -40, too quiet or the wrong input. Green: fine. Yellow: above -6, \
-                 little headroom. Red: clipping.",
+                "Green: -20 to -6, as it should be. Gray: quieter; a sweep in a quiet room still \
+                 works down to about -40. Yellow: above -6, little headroom. Red: clipping.",
             ),
             (
                 "What to turn",
