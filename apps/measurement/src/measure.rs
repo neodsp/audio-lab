@@ -19,6 +19,7 @@ use num::complex::Complex64;
 use serde::{Deserialize, Serialize};
 
 use crate::average::Method;
+use crate::check::{CheckRequest, TestSound};
 use crate::live::LiveRequest;
 use crate::room::{self, RoomAcoustics};
 
@@ -250,6 +251,34 @@ impl Settings {
             time_zero: self.time_zero(),
             loopback: self.loopback,
             travel: self.travel_ms / 1000.0,
+        }
+    }
+
+    /// What a check before the measurement needs: the microphones and the loopback.
+    pub fn check_request(&self) -> CheckRequest {
+        let mut inputs: Vec<u16> = enabled(&self.inputs).into_iter().map(|(i, _)| i).collect();
+        if let Some(loopback) = self.loopback.filter(|l| !inputs.contains(&l.input)) {
+            inputs.push(loopback.input);
+        }
+        // a stream needs an input, also only to find the speakers
+        if inputs.is_empty() {
+            inputs.push(0);
+        }
+        CheckRequest {
+            device: self.device(),
+            num_outputs: self.outputs.len() as u16,
+            inputs,
+            loopback: self.loopback,
+            sample_rate: f64::from(self.sample_rate),
+        }
+    }
+
+    /// What the measurement plays.
+    pub fn test_sound(&self) -> TestSound {
+        if self.live {
+            TestSound::Noise
+        } else {
+            TestSound::Sweep(self.freq_low..self.freq_high)
         }
     }
 
@@ -573,16 +602,18 @@ impl Job {
     }
 }
 
-/// Plays the sweeps and records, or simulates that, and finds the responses. Blocks until done,
-/// or until `cancel` is set.
-pub fn run(request: &Request, cancel: &AtomicBool) -> Result<Outcome, String> {
-    let stopped = || cancel.load(Ordering::Relaxed);
-    let sample_rate = request.sample_rate;
-    let sweep = generate_sweep(
-        request.sweep_len,
-        request.range.clone(),
+/// The sweep of a measurement, `len` samples over `range` (Hz).
+pub fn sweep(
+    len: usize,
+    range: Range<f64>,
+    amplitude: f64,
+    sample_rate: f64,
+) -> Result<TimeSignal, String> {
+    generate_sweep(
+        len,
+        range,
         SweepConfig {
-            amplitude: 10f64.powf(request.level_db / 20.0),
+            amplitude,
             sample_rate,
             num_channels: 1,
             // a full cycle of 20 Hz, so the sweep doesn't start with a click
@@ -591,7 +622,20 @@ pub fn run(request: &Request, cancel: &AtomicBool) -> Result<Outcome, String> {
             sweep_type: SweepType::Exponential,
         },
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| error.to_string())
+}
+
+/// Plays the sweeps and records, or simulates that, and finds the responses. Blocks until done,
+/// or until `cancel` is set.
+pub fn run(request: &Request, cancel: &AtomicBool) -> Result<Outcome, String> {
+    let stopped = || cancel.load(Ordering::Relaxed);
+    let sample_rate = request.sample_rate;
+    let sweep = sweep(
+        request.sweep_len,
+        request.range.clone(),
+        10f64.powf(request.level_db / 20.0),
+        sample_rate,
+    )?;
 
     let config = SequenceConfig {
         // the loopback last
@@ -1201,6 +1245,26 @@ mod tests {
         settings.live_from_loopback = false;
         assert_eq!(settings.live_request().travel_ms, None);
         assert_eq!(settings.live_request().loopback, settings.loopback);
+    }
+
+    #[test]
+    fn a_check_meters_the_microphones_and_the_loopback() {
+        let mut settings = two_by_two(TimeZero::OwnPeak);
+        assert_eq!(settings.check_request().inputs, [0, 2]);
+        settings.set_loopback(true);
+        assert_eq!(settings.check_request().inputs, [0, 2, 3]);
+        assert_eq!(settings.check_request().num_outputs, 4);
+        // the loopback on a microphone is a mistake, but no reason to record it twice
+        settings.inputs[3].enabled = true;
+        assert_eq!(settings.check_request().inputs, [0, 2, 3]);
+        settings.set_loopback(false);
+        for input in &mut settings.inputs {
+            input.enabled = false;
+        }
+        assert_eq!(settings.check_request().inputs, [0]);
+        assert_eq!(settings.test_sound(), TestSound::Sweep(20.0..20_000.0));
+        settings.live = true;
+        assert_eq!(settings.test_sound(), TestSound::Noise);
     }
 
     #[test]

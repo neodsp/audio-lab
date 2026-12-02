@@ -563,8 +563,9 @@ impl MeasurementApp {
                 |this, _, event: &SetupEvent, window, cx| match event {
                     SetupEvent::Start(request) => this.start(request.clone(), window, cx),
                     SetupEvent::StartLive(request) => this.start_live(request.clone(), window, cx),
+                    SetupEvent::Check(output) => this.start_check(*output, cx),
                     SetupEvent::Close => {
-                        this.side_bar = SideBar::Measurements;
+                        this.show_side_bar(SideBar::Measurements, cx);
                         cx.notify();
                     }
                 },
@@ -893,7 +894,7 @@ impl MeasurementApp {
                     cx,
                 );
                 self.warnings = outcome.warnings;
-                self.side_bar = SideBar::Measurements;
+                self.show_side_bar(SideBar::Measurements, cx);
                 let taken = self.group_names();
                 self.setup.update(cx, |setup, cx| {
                     setup.count_up(taken.iter().map(|n| n.as_ref()), window, cx)
@@ -1085,7 +1086,7 @@ impl MeasurementApp {
             _ticker: ticker,
             _subscription: subscription,
         });
-        self.side_bar = SideBar::Measurements;
+        self.show_side_bar(SideBar::Measurements, cx);
         cx.notify();
     }
 
@@ -1455,7 +1456,7 @@ impl MeasurementApp {
             self.next_group_id += 1;
         }
         self.session = Some(dir);
-        self.side_bar = SideBar::Measurements;
+        self.show_side_bar(SideBar::Measurements, cx);
         // the setup checks new names against them
         let taken = self.group_names();
         self.setup.update(cx, |setup, cx| {
@@ -1535,7 +1536,7 @@ impl MeasurementApp {
             );
         }
         self.warnings = warnings;
-        self.side_bar = SideBar::Measurements;
+        self.show_side_bar(SideBar::Measurements, cx);
         let taken = self.group_names();
         self.setup.update(cx, |setup, cx| {
             setup.renumber(taken.iter().map(|n| n.as_ref()), window, cx)
@@ -1571,7 +1572,7 @@ impl MeasurementApp {
             name,
             busy: false,
         });
-        self.side_bar = SideBar::Average;
+        self.show_side_bar(SideBar::Average, cx);
         cx.notify();
     }
 
@@ -1584,7 +1585,7 @@ impl MeasurementApp {
         }
         match self.side_bar {
             SideBar::Setup => {
-                self.side_bar = SideBar::Measurements;
+                self.show_side_bar(SideBar::Measurements, cx);
                 cx.notify();
             }
             SideBar::Average => self.close_averaging(cx),
@@ -1602,7 +1603,7 @@ impl MeasurementApp {
             }
         }
         if self.side_bar == SideBar::Average {
-            self.side_bar = SideBar::Measurements;
+            self.show_side_bar(SideBar::Measurements, cx);
         }
         self.refresh_plots(cx);
     }
@@ -2092,9 +2093,33 @@ impl MeasurementApp {
         }
     }
 
+    /// Switches the side bar. Out of the setup, its check lets go of the device.
+    fn show_side_bar(&mut self, side_bar: SideBar, cx: &mut Context<Self>) {
+        if side_bar != SideBar::Setup {
+            self.setup.update(cx, |setup, cx| setup.stop_check(cx));
+        }
+        self.side_bar = side_bar;
+    }
+
+    /// Starts the check of the setup, with the test sound on `output` if given, unless the
+    /// device is in use.
+    fn start_check(&mut self, output: Option<u16>, cx: &mut Context<Self>) {
+        if self.job.is_some() {
+            return;
+        }
+        let live = self.live.is_some();
+        self.setup.update(cx, |setup, cx| {
+            if live {
+                setup.set_error(Some("Stop the live measurement first.".into()), cx);
+            } else {
+                setup.start_check(output, cx);
+            }
+        });
+    }
+
     fn new_measurement(&mut self, cx: &mut Context<Self>) {
         self.close_averaging(cx);
-        self.side_bar = SideBar::Setup;
+        self.show_side_bar(SideBar::Setup, cx);
         cx.notify();
     }
 

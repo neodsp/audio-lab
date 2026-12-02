@@ -1,5 +1,7 @@
 //! The setup of a new measurement, in the side bar: sweep or live, devices, speakers and
-//! microphones, the sweep or the noise.
+//! microphones, the sweep or the noise. Plays test sounds and meters the inputs before it starts.
+
+use std::time::Duration;
 
 use gpui_kit::base::FocusableExt as _;
 use gpui_kit::base::Selectable as _;
@@ -17,11 +19,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::info_card;
+use crate::check::{Check, Meter, Rating};
 use crate::devices::{self, DeviceList};
 use crate::live::{LiveRequest, period_len};
 use crate::measure::{self, Channel, Loopback, Request, Settings, TimeZero, is_marked, same_name};
 use crate::theme::palette;
 
+/// How often the meters of a check update.
+const METER_UPDATE: Duration = Duration::from_millis(50);
 /// Width of the labels in front of the controls.
 const LABEL_WIDTH: f32 = 84.0;
 
@@ -49,6 +54,8 @@ type ChoiceState<T> = Entity<SelectState<Vec<Choice<T>>>>;
 pub enum SetupEvent {
     Start(Request),
     StartLive(LiveRequest),
+    /// Check the levels, and play the test sound on an output if given.
+    Check(Option<u16>),
     Close,
 }
 
@@ -95,6 +102,9 @@ pub struct Setup {
     travel: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
     _scan: Option<Task<()>>,
+    /// The check of the speakers and levels, while it runs.
+    check: Option<Check>,
+    _check_ticker: Option<Task<()>>,
 }
 
 impl EventEmitter<SetupEvent> for Setup {}
@@ -306,6 +316,8 @@ impl Setup {
             travel,
             _subscriptions: subscriptions,
             _scan: None,
+            check: None,
+            _check_ticker: None,
         };
         setup.update_sweep_lengths(window, cx);
         setup.update_averaging(window, cx);
@@ -401,6 +413,7 @@ impl Setup {
 
     /// Starts listing the devices in the background.
     fn scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_check(cx);
         self.devices = DeviceList::Scanning;
         cx.notify();
         self._scan = Some(cx.spawn_in(window, async move |this, cx| {
@@ -538,6 +551,8 @@ impl Setup {
 
     fn start(&mut self, cx: &mut Context<Self>) {
         if self.problem().is_none() {
+            // the measurement needs the device
+            self.stop_check(cx);
             self.error = None;
             cx.emit(if self.settings.live {
                 SetupEvent::StartLive(self.settings.live_request())
@@ -545,6 +560,105 @@ impl Setup {
                 SetupEvent::Start(self.settings.request())
             });
         }
+    }
+
+    /// Opens the device to meter the inputs, and plays the test sound on `output` if given.
+    pub fn start_check(&mut self, output: Option<u16>, cx: &mut Context<Self>) {
+        self.error = None;
+        match Check::start(self.settings.check_request(), self.settings.level_db) {
+            Ok(check) => self.check = Some(check),
+            Err(error) => {
+                self.stop_check(cx);
+                self.set_error(Some(error), cx);
+                return;
+            }
+        }
+        self._check_ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(METER_UPDATE).await;
+                if this.update(cx, |this, cx| this.check_tick(cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+        if let Some(output) = output {
+            self.play(output, cx);
+        }
+        cx.notify();
+    }
+
+    /// Lets go of the device.
+    pub fn stop_check(&mut self, cx: &mut Context<Self>) {
+        if self.check.take().is_some() {
+            cx.notify();
+        }
+        self._check_ticker = None;
+    }
+
+    fn check_tick(&mut self, cx: &mut Context<Self>) {
+        let Some(check) = &mut self.check else { return };
+        // another device, sample rate or microphone
+        if check.request != self.settings.check_request() {
+            // the old stream goes first
+            self.check = None;
+            self.start_check(None, cx);
+            return;
+        }
+        check.set_level(self.settings.level_db);
+        if let Err(error) = check.poll() {
+            self.stop_check(cx);
+            self.set_error(Some(error), cx);
+        }
+        cx.notify();
+    }
+
+    /// Plays the test sound on `output`, or stops it there.
+    fn play(&mut self, output: u16, cx: &mut Context<Self>) {
+        let sound = self.settings.test_sound();
+        let Some(check) = &mut self.check else {
+            cx.emit(SetupEvent::Check(Some(output)));
+            return;
+        };
+        if check.playing() == Some(output) {
+            check.stop_playing();
+        } else {
+            let result = check.play(output, &sound);
+            self.error = result.err();
+        }
+        cx.notify();
+    }
+
+    /// The meter of `input`, while a check runs.
+    fn render_meter(&self, input: u16, cx: &App) -> Option<Div> {
+        let check = self.check.as_ref()?;
+        let meter = check.meters.iter().find(|m| m.input == input)?;
+        Some(level_meter(meter, cx))
+    }
+
+    /// The button that starts and stops the check, and what the levels mean.
+    fn render_check_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let checking = self.check.is_some();
+        h_flex()
+            .gap_1()
+            .child(
+                Button::new("check-levels")
+                    .ghost()
+                    .xsmall()
+                    .label(if checking {
+                        "Stop check"
+                    } else {
+                        "Check levels"
+                    })
+                    .selected(checking)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.check.is_some() {
+                            this.stop_check(cx);
+                        } else {
+                            cx.emit(SetupEvent::Check(None));
+                        }
+                    })),
+            )
+            .child(levels_info(cx))
     }
 
     /// Sweep or live.
@@ -680,6 +794,7 @@ impl Setup {
         };
         let prefix = if outputs { "output" } else { "input" };
         let edited = self.edited[usize::from(!outputs)];
+        let playing = self.check.as_ref().and_then(Check::playing);
         v_flex()
             .gap_1()
             .children(
@@ -730,6 +845,33 @@ impl Setup {
                                     cx,
                                 ))
                             })
+                            .when(outputs, |this| {
+                                let output = index as u16;
+                                let playing = playing == Some(output);
+                                this.child(
+                                    Button::new(("play", index))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(if playing {
+                                            IconName::Square
+                                        } else {
+                                            IconName::Play
+                                        })
+                                        .tooltip(if playing {
+                                            "Stop"
+                                        } else {
+                                            "Play a test sound here, at the level below"
+                                        })
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.play(output, cx)
+                                            }),
+                                        ),
+                                )
+                            })
+                            .when(!outputs && channel.enabled, |this| {
+                                this.children(self.render_meter(index as u16, cx))
+                            })
                     }),
             )
     }
@@ -754,7 +896,23 @@ impl Setup {
                     "Output",
                     Select::new(&self.loopback_output).small(),
                 ))
-                .child(row(cx, "Input", Select::new(&self.loopback_input).small()))
+                .child(row(
+                    cx,
+                    "Input",
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Select::new(&self.loopback_input).small()),
+                        )
+                        .children(
+                            self.settings
+                                .loopback
+                                .and_then(|l| self.render_meter(l.input, cx)),
+                        ),
+                ))
                 .child(hint(
                     cx,
                     "Connect no speaker to this output, switch phantom power off on this input, \
@@ -898,7 +1056,10 @@ impl Render for Setup {
                                 .child(self.render_devices(cx))
                                 .child(section(cx, "Speakers"))
                                 .child(self.render_channels(true, cx))
-                                .child(section(cx, "Microphones"))
+                                .child(with_info(
+                                    section(cx, "Microphones"),
+                                    self.render_check_button(cx),
+                                ))
                                 .child(self.render_channels(false, cx))
                                 .map(|this| {
                                     if self.settings.live {
@@ -1051,7 +1212,7 @@ fn sweep_lengths(sample_rate: u32) -> Vec<Choice<u32>> {
         .collect()
 }
 
-fn section(cx: &App, title: &'static str) -> impl IntoElement {
+fn section(cx: &App, title: &'static str) -> impl IntoElement + use<> {
     div()
         .pt_3()
         .pb_1()
@@ -1070,6 +1231,67 @@ fn with_info(control: impl IntoElement, info: impl IntoElement) -> impl IntoElem
 }
 
 // The cards below: short, what matters most in the first sentence, and every option there is.
+
+fn levels_info(cx: &App) -> impl IntoElement {
+    info_card(
+        "levels-info",
+        "Check levels",
+        [
+            (
+                "What to aim for",
+                "A peak between -20 and -6 dBFS at each mic while a speaker plays. Press play at \
+                 a speaker: it sounds like the measurement, at the same level.",
+            ),
+            (
+                "Colors",
+                "Gray: below -40, too quiet or the wrong input. Green: fine. Yellow: above -6, \
+                 little headroom. Red: clipping.",
+            ),
+            (
+                "What to turn",
+                "The input gain first. Raise the level or the amplifier only if the mic stays too \
+                 quiet. A long sweep can get a bit louder than the test.",
+            ),
+        ],
+        cx,
+    )
+}
+
+/// A bar for the level now and the peak held, colored by how good the peak is.
+fn level_meter(meter: &Meter, cx: &App) -> Div {
+    let color = match Rating::of(meter.held_db) {
+        Rating::Low => palette::text_placeholder(cx),
+        Rating::Good => palette::success(cx),
+        Rating::Hot => palette::warning(cx),
+        Rating::Clipping => palette::error(cx),
+    };
+    // from -60 dBFS to full scale
+    let filled = ((meter.level_db + 60.0) / 60.0).clamp(0.0, 1.0) as f32;
+    h_flex()
+        .flex_shrink_0()
+        .gap_1()
+        .child(
+            div()
+                .w(px(48.0))
+                .h(px(6.0))
+                .rounded(px(3.0))
+                .overflow_hidden()
+                .bg(palette::border(cx))
+                .child(div().h_full().w(relative(filled)).bg(color)),
+        )
+        .child(
+            div()
+                .w(px(30.0))
+                .text_xs()
+                .text_right()
+                .text_color(color)
+                .child(match Rating::of(meter.held_db) {
+                    Rating::Clipping => "clip".to_string(),
+                    _ if meter.held_db < -99.0 => "-∞".to_string(),
+                    _ => format!("{:.0}", meter.held_db),
+                }),
+        )
+}
 
 fn loopback_info(cx: &App) -> impl IntoElement {
     info_card(
