@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stream, e.g. a sweep per speaker while several mics record. Repeats the measurement on
   dropouts and ignores those while the device starts up, but never returns a recording with
   gaps. `DeviceConfig` selects the devices, stream settings, settle time and attempts.
+- `signal::measure::clipping_channels` tells which channels of a recording clip: those that
+  reach `CLIPPING_LEVEL_DB` (-0.1 dBFS).
 - Live measurements: `signal::measure::live_channel` records inputs next to a reference signal
   without locks on the audio thread, and `signal::playback::LiveSession` runs it on an audio
   device. `signal::measure::NoiseSource` plays looped pink (or white) noise on several outputs

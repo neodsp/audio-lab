@@ -13,14 +13,13 @@ use std::time::{Duration, Instant};
 use audio_lab::dsp::{ConvolveMode, DeconvolutionConfig, convolve, deconvolve};
 use audio_lab::signal::TimeSignal;
 use audio_lab::signal::audio_blocks::AudioBlockMut;
-use audio_lab::signal::measure::{LiveSnapshot, NoiseSource, NoiseSourceConfig};
+use audio_lab::signal::measure::{CLIPPING_LEVEL_DB, LiveSnapshot, NoiseSource, NoiseSourceConfig};
 use audio_lab::signal::ndarray::Array2;
 use audio_lab::signal::playback::{DeviceConfig, LiveSession, LiveSessionConfig};
 
 use crate::live::{db_to_gain, period_len};
 use crate::measure::{
-    CLIPPING_LEVEL_DB, Lcg, Loopback, SIMULATED_LATENCY_MS, channel, loopback_latency,
-    simulated_room, sweep,
+    Lcg, Loopback, SIMULATED_LATENCY_MS, channel, loopback_latency, simulated_room, sweep,
 };
 
 /// How long the test sound is, in seconds.

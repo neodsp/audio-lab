@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use audio_lab::dsp::{ConvolveMode, DeconvolutionConfig, convolve, deconvolve, window_and_trim};
-use audio_lab::signal::measure::{SequenceConfig, Step};
+use audio_lab::signal::measure::{CLIPPING_LEVEL_DB, SequenceConfig, Step, clipping_channels};
 use audio_lab::signal::ndarray::{Array2, Axis};
 use audio_lab::signal::playback::{DeviceConfig, play_and_record_cancellable};
 use audio_lab::signal::{
@@ -526,9 +526,6 @@ pub struct Response {
     pub room: Option<RoomAcoustics>,
 }
 
-/// The peak level in dBFS from which a recording counts as clipping.
-pub const CLIPPING_LEVEL_DB: f64 = -0.1;
-
 impl Response {
     /// Whether its recording clips. Never for a response without a recording of its own, like
     /// an average or an imported impulse response.
@@ -691,6 +688,7 @@ pub fn run(request: &Request, cancel: &AtomicBool) -> Result<Outcome, String> {
         warnings: Vec::new(),
     };
     for ((_, speaker), recording) in request.speakers.iter().zip(&recordings) {
+        let clipping = clipping_channels(recording);
         let latency = match request.loopback {
             Some(loopback) => {
                 let looped = channel(recording, request.mics.len());
@@ -728,7 +726,7 @@ pub fn run(request: &Request, cancel: &AtomicBool) -> Result<Outcome, String> {
                 .channel(0)
                 .iter()
                 .fold(1e-12f64, |m, s| m.max(s.abs()));
-            if peak >= 1.0 {
+            if clipping[index] {
                 outcome.warnings.push(format!(
                     "{label}: the recording clips, lower the level or the input gain"
                 ));

@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use audio_lab::dsp::{DeconvolutionConfig, deconvolve, window_and_trim};
 use audio_lab::plot::freq::{FreqPlotOptions, show_magnitude_and_phase};
-use audio_lab::signal::measure::{SequenceConfig, Step};
+use audio_lab::signal::measure::{SequenceConfig, Step, clipping_channels};
 use audio_lab::signal::playback::{DeviceConfig, play_and_record};
 use audio_lab::signal::{FreqSignal, SweepConfig, SweepType, TimeSignal, generate_sweep};
 use num::complex::Complex64;
@@ -88,11 +88,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\nspeaker  mic  peak (dBFS)  IR start (ms)");
     for (&output, recording) in args.outputs.iter().zip(&recordings) {
+        let clipping = clipping_channels(recording);
         for (index, &input) in args.inputs.iter().enumerate() {
             let label = format!("out {output} -> in {input}");
             let mic = channel(recording, index);
             let peak = mic.channel(0).iter().fold(0.0f64, |m, s| m.max(s.abs()));
-            if peak >= 1.0 {
+            if clipping[index] {
                 println!("{label}: the recording clips, lower --level or the input gain");
             }
 

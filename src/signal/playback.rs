@@ -143,6 +143,9 @@ fn whole_sample_rate(sample_rate: f64) -> Result<u32, PlaybackError> {
 /// repeated, up to [`DeviceConfig::attempts`] times, before [`PlaybackError::Dropouts`] is
 /// returned. Dropouts while the stream starts up ([`DeviceConfig::settle`]) are ignored.
 ///
+/// A clipped recording is returned like any other. Check for it with
+/// [`clipping_channels`](crate::signal::measure::clipping_channels).
+///
 /// ```no_run
 /// use audio_lab::dsp::{DeconvolutionConfig, deconvolve};
 /// use audio_lab::signal::measure::{SequenceConfig, Step};

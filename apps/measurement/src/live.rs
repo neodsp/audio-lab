@@ -15,7 +15,9 @@ use audio_lab::dsp::{
     ConvolveMode, TransferFunctionConfig, coherence, convolve, transfer_function,
 };
 use audio_lab::signal::audio_blocks::AudioBlockMut;
-use audio_lab::signal::measure::{LiveSnapshot, NoiseControls, NoiseSource, NoiseSourceConfig};
+use audio_lab::signal::measure::{
+    CLIPPING_LEVEL_DB, LiveSnapshot, NoiseControls, NoiseSource, NoiseSourceConfig,
+};
 use audio_lab::signal::ndarray::{Array2, Axis};
 use audio_lab::signal::playback::{DeviceConfig, LiveSession, LiveSessionConfig};
 use audio_lab::signal::{FreqSignal, TimeSignal};
@@ -23,8 +25,8 @@ use num::complex::Complex64;
 
 use crate::curves::Curves;
 use crate::measure::{
-    CLIPPING_LEVEL_DB, Lcg, Loopback, Origin, Response, SIMULATED_LATENCY_MS,
-    describe_loopback_zero, loopback_latency, peak_index, simulated_room,
+    Lcg, Loopback, Origin, Response, SIMULATED_LATENCY_MS, describe_loopback_zero,
+    loopback_latency, peak_index, simulated_room,
 };
 
 /// How long after switching speakers the recording still holds the old setting: the
