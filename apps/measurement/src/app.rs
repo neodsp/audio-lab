@@ -3316,14 +3316,10 @@ impl MeasurementApp {
             .border_b_1()
             .border_color(palette::border(cx));
         if tab == Tab::Room {
-            return Some(
-                toolbar.child(
-                    h_flex()
-                        .gap_1()
-                        .child(self.render_room_parameters(cx))
-                        .child(self.render_room_parameter_info(cx)),
-                ),
-            );
+            return Some(toolbar.child(self.render_room_parameters(cx)).child(
+                // at the right end, like the other plots'
+                div().ml_auto().child(self.render_room_parameter_info(cx)),
+            ));
         }
         // what the plot shows, at the right end
         let info = || {
