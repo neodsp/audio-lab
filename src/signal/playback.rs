@@ -11,7 +11,8 @@ use audio_host::{
 
 use crate::signal::TimeSignal;
 use crate::signal::measure::{
-    LiveConfig, LiveReader, LiveSnapshot, RecordError, Sequence, SequenceConfig, Step, live_channel,
+    LiveConfig, LiveReader, LiveSnapshot, LiveWriter, RecordError, Sequence, SequenceConfig, Step,
+    live_channel,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -94,6 +95,36 @@ impl DeviceConfig {
     }
 }
 
+/// Calls `start` with `config`, and again with more channels if the device can't open so few:
+/// some hosts (PipeWire) only open all channels of a device. The callback must cope with
+/// channels it doesn't need.
+fn start_with_enough_channels(
+    mut config: Config,
+    mut start: impl FnMut(Config) -> Result<(), audio_host::Error>,
+) -> Result<(), audio_host::Error> {
+    loop {
+        match start(config.clone()) {
+            Err(audio_host::Error::UnsupportedInputChannels { supported, .. })
+                if supported > config.num_input_channels =>
+            {
+                config.num_input_channels = supported;
+            }
+            Err(audio_host::Error::UnsupportedOutputChannels { supported, .. })
+                if supported > config.num_output_channels =>
+            {
+                config.num_output_channels = supported;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn silence(output: &mut BlockMut<'_>) {
+    for channel in 0..output.num_channels() {
+        output.channel_iter_mut(channel).for_each(|s| *s = 0.0);
+    }
+}
+
 fn whole_sample_rate(sample_rate: f64) -> Result<u32, PlaybackError> {
     if sample_rate.fract() != 0.0 || sample_rate < 1.0 || sample_rate > f64::from(u32::MAX) {
         return Err(PlaybackError::FractionalSampleRate(sample_rate));
@@ -111,6 +142,9 @@ fn whole_sample_rate(sample_rate: f64) -> Result<u32, PlaybackError> {
 /// A dropout during the measurement would leave a gap in the recording, so the measurement is
 /// repeated, up to [`DeviceConfig::attempts`] times, before [`PlaybackError::Dropouts`] is
 /// returned. Dropouts while the stream starts up ([`DeviceConfig::settle`]) are ignored.
+///
+/// A clipped recording is returned like any other. Check for it with
+/// [`clipping_channels`](crate::signal::measure::clipping_channels).
 ///
 /// ```no_run
 /// use audio_lab::dsp::{DeconvolutionConfig, deconvolve};
@@ -176,27 +210,28 @@ fn record_once(
     let duration = Duration::from_secs_f64(sequence.total_frames() as f64 / sequence.sample_rate());
     let mut host = device.open()?;
 
-    // the callback outputs silence until `start` is set, then owns the sequence and hands it
-    // back once it is done
-    let start = Arc::new(AtomicBool::new(false));
-    let start_in_callback = start.clone();
-    let (done_tx, done_rx) = mpsc::sync_channel(1);
-    let mut running = Some(sequence);
-    host.start(stream_config, move |input, mut output| {
-        let sequence = match running.as_mut() {
-            Some(sequence) if start_in_callback.load(Ordering::Acquire) => sequence,
-            _ => {
-                for channel in 0..output.num_channels() {
-                    output.channel_iter_mut(channel).for_each(|s| *s = 0.0);
-                }
-                return;
+    // the callback outputs silence until it gets the sequence, and hands it back once it is done
+    let mut channels = None;
+    start_with_enough_channels(stream_config, |config| {
+        let (start_tx, start_rx) = mpsc::sync_channel::<Sequence>(1);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        channels = Some((start_tx, done_rx));
+        let mut running = None;
+        host.start(config, move |input, mut output| {
+            if running.is_none() {
+                running = start_rx.try_recv().ok();
             }
-        };
-        sequence.process(&input, &mut output);
-        if sequence.is_done() {
-            let _ = done_tx.try_send(running.take());
-        }
+            let Some(sequence) = running.as_mut() else {
+                silence(&mut output);
+                return;
+            };
+            sequence.process(&input, &mut output);
+            if sequence.is_done() {
+                let _ = done_tx.try_send(running.take());
+            }
+        })
     })?;
+    let (start_tx, done_rx) = channels.expect("set when the stream started");
 
     // dropouts while the device starts up don't touch the recording. Counted before the
     // measurement starts, so a dropout right at the start counts rather than being missed.
@@ -212,7 +247,8 @@ fn record_once(
         return Err(PlaybackError::Cancelled);
     }
     let xruns_before = host.status().xruns;
-    start.store(true, Ordering::Release);
+    // it can only fail if the stream is gone, which shows below
+    let _ = start_tx.try_send(sequence);
 
     // a generous deadline: the device may start late, but a stuck stream must not hang forever
     let deadline = Instant::now() + duration * 2 + Duration::from_secs(5);
@@ -250,7 +286,8 @@ fn record_once(
 pub struct LiveSessionConfig {
     /// Input channels to record, one per mic.
     pub inputs: Vec<u16>,
-    /// Output channels the stream opens, e.g.
+    /// Output channels the source needs. The stream has more if the device can't open so few; the
+    /// output block starts silent. E.g.
     /// [`NoiseSource::num_output_channels`](crate::signal::measure::NoiseSource::num_output_channels).
     pub num_output_channels: u16,
     pub sample_rate: f64,
@@ -315,12 +352,12 @@ impl LiveSession {
     /// relative to), see
     /// [`LiveWriter::process`](crate::signal::measure::LiveWriter::process). It must be real-time safe.
     pub fn start(
-        mut source: impl FnMut(&mut BlockMut<'_>, &mut [f32]) + Send + 'static,
+        source: impl FnMut(&mut BlockMut<'_>, &mut [f32]) + Send + 'static,
         config: &LiveSessionConfig,
         device: &DeviceConfig,
     ) -> Result<Self, PlaybackError> {
         let history = (config.history.as_secs_f64() * config.sample_rate).ceil() as usize;
-        let (mut writer, reader) = live_channel(&LiveConfig {
+        let (writer, reader) = live_channel(&LiveConfig {
             inputs: config.inputs.clone(),
             sample_rate: config.sample_rate,
             history,
@@ -333,11 +370,29 @@ impl LiveSession {
             config.num_output_channels,
         )?;
         let mut host = device.open()?;
-        host.start(stream_config, move |input, mut output| {
-            writer.process(&input, &mut output, |output, reference| {
-                source(output, reference)
-            });
+        // the callback gets the writer and the source once the stream has started: `start` may
+        // take more than one attempt
+        let mut start_tx = None;
+        start_with_enough_channels(stream_config, |config| {
+            let (tx, start_rx) = mpsc::sync_channel(1);
+            start_tx = Some(tx);
+            let mut running = None;
+            host.start(config, move |input, mut output| {
+                // also the channels the source doesn't know of
+                silence(&mut output);
+                if running.is_none() {
+                    running = start_rx.try_recv().ok();
+                }
+                if let Some((writer, source)) = &mut running {
+                    let writer: &mut LiveWriter = writer;
+                    writer.process(&input, &mut output, source);
+                }
+            })
         })?;
+        // it can only fail if the stream is gone, which `status` tells
+        let _ = start_tx
+            .expect("set when the stream started")
+            .try_send((writer, source));
         Ok(Self { host, reader })
     }
 
@@ -370,31 +425,32 @@ pub fn play(signal: &TimeSignal) -> Result<(), audio_host::Error> {
     let num_frames = 512;
     let interleaved: Vec<f32> = signal.time_data().t().iter().map(|&s| s as f32).collect();
     let total_frames = signal.num_time_steps();
-    let mut next_frame = 0usize;
-
+    let interleaved: Arc<[f32]> = interleaved.into();
     let mut host = AudioHost::new()?;
-    host.start(
-        Config::default()
-            .with_input_channels(0)
-            .with_output_channels(num_output_channels)
-            .with_sample_rate(sample_rate)
-            .with_num_frames(num_frames),
-        move |_input, mut output| {
+    let config = Config::default()
+        .with_input_channels(0)
+        .with_output_channels(num_output_channels)
+        .with_sample_rate(sample_rate)
+        .with_num_frames(num_frames);
+    start_with_enough_channels(config, |config| {
+        let interleaved = Arc::clone(&interleaved);
+        let mut next_frame = 0usize;
+        host.start(config, move |_input, mut output| {
+            silence(&mut output);
+            let num_channels = output.num_channels().min(num_output_channels);
             for frame in 0..output.num_frames() {
                 let src_frame = next_frame;
                 next_frame += 1;
-
-                for ch in 0..output.num_channels() as usize {
-                    let sample = if src_frame < total_frames {
-                        interleaved[src_frame * num_output_channels as usize + ch]
-                    } else {
-                        0.0
-                    };
-                    *output.sample_mut(ch as u16, frame) = sample;
+                if src_frame >= total_frames {
+                    continue;
+                }
+                for ch in 0..num_channels {
+                    let src = src_frame * num_output_channels as usize + ch as usize;
+                    *output.sample_mut(ch, frame) = interleaved[src];
                 }
             }
-        },
-    )?;
+        })
+    })?;
 
     std::thread::sleep(Duration::from_secs_f64(
         signal.length_in_seconds() + num_frames as f64 / sample_rate as f64,
@@ -406,6 +462,52 @@ pub fn play(signal: &TimeSignal) -> Result<(), audio_host::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a device that only opens exactly these channels answers.
+    fn exactly(inputs: u16, outputs: u16) -> impl Fn(&Config) -> Result<(), audio_host::Error> {
+        move |config| {
+            if config.num_input_channels != inputs {
+                Err(audio_host::Error::UnsupportedInputChannels {
+                    requested: config.num_input_channels,
+                    supported: inputs,
+                })
+            } else if config.num_output_channels != outputs {
+                Err(audio_host::Error::UnsupportedOutputChannels {
+                    requested: config.num_output_channels,
+                    supported: outputs,
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn opens_all_channels_if_the_device_needs_it() {
+        let config = |inputs, outputs| {
+            Config::default()
+                .with_input_channels(inputs)
+                .with_output_channels(outputs)
+        };
+        let device = exactly(4, 2);
+        let mut tried = Vec::new();
+        let mut open = |inputs, outputs| {
+            tried.clear();
+            let result = start_with_enough_channels(config(inputs, outputs), |config| {
+                tried.push((config.num_input_channels, config.num_output_channels));
+                device(&config)
+            });
+            (result.is_ok(), tried.clone())
+        };
+        assert_eq!(open(1, 1), (true, vec![(1, 1), (4, 1), (4, 2)]));
+        assert_eq!(open(4, 2), (true, vec![(4, 2)]));
+        // more than the device has stays an error
+        assert_eq!(open(5, 2), (false, vec![(5, 2)]));
+        assert_eq!(open(1, 3), (false, vec![(1, 3), (4, 3)]));
+        // no device at all
+        let none = exactly(0, 0);
+        assert!(start_with_enough_channels(config(1, 1), |config| none(&config)).is_err());
+    }
 
     #[test]
     #[ignore]

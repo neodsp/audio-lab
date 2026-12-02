@@ -40,7 +40,9 @@ use audio_lab::dsp::{
 };
 use audio_lab::signal::FreqSignal;
 use audio_lab::signal::audio_blocks::AudioBlockMut;
-use audio_lab::signal::measure::{NoiseControls, NoiseSource, NoiseSourceConfig};
+use audio_lab::signal::measure::{
+    CLIPPING_LEVEL_DB, NoiseControls, NoiseSource, NoiseSourceConfig,
+};
 use audio_lab::signal::playback::{DeviceConfig, LiveSession, LiveSessionConfig};
 use eframe::egui;
 use egui_plot::{
@@ -583,7 +585,7 @@ impl eframe::App for LiveNoiseApp {
             ui.horizontal(|ui| {
                 for (curve, peak) in self.curves.iter().zip(&self.peak_db) {
                     let text = format!("{}: peak {peak:.1} dBFS", curve.label);
-                    if *peak >= -0.1 {
+                    if *peak >= CLIPPING_LEVEL_DB {
                         ui.colored_label(egui::Color32::RED, format!("{text}, clipping!"));
                     } else {
                         ui.label(text);
