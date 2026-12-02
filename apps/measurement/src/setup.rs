@@ -764,9 +764,6 @@ impl Setup {
     }
 
     fn render_sweep(&self, cx: &App) -> impl IntoElement {
-        // a single speaker's own peak is the only time zero there is, without a loopback
-        let several = self.settings.outputs.iter().filter(|c| c.enabled).count() > 1;
-        let loopback = self.settings.loopback.is_some();
         v_flex()
             .gap_2()
             .child(row(
@@ -784,21 +781,32 @@ impl Setup {
                 cx,
                 "The tail is recorded after each sweep: longer than the latency plus the reverb.",
             ))
-            .when(several || loopback, |this| {
-                this.child(row(cx, "Time zero", Select::new(&self.time_zero).small()))
-                    .child(hint(
-                        cx,
-                        "The phase counts from here. Choose a speaker to compare the phase between \
-                         speakers of this run, e.g. a main speaker and a sub.",
-                    ))
-            })
+    }
+
+    /// Whether there is a choice what the phase counts from: a single speaker's own peak is the
+    /// only time zero there is, without a loopback.
+    fn has_phase_settings(&self) -> bool {
+        let several = self.settings.outputs.iter().filter(|c| c.enabled).count() > 1;
+        several || self.settings.loopback.is_some()
+    }
+
+    /// What the phase counts from, below the loopback that adds to the choice.
+    fn render_phase(&self, cx: &App) -> impl IntoElement {
+        v_flex()
+            .gap_2()
+            .child(row(cx, "Time zero", Select::new(&self.time_zero).small()))
+            .child(hint(
+                cx,
+                "The phase counts from here. Choose a speaker to compare the phase between \
+                 speakers of this run, e.g. a main speaker and a sub.",
+            ))
             .when(self.settings.time_zero() == TimeZero::Loopback, |this| {
                 this.child(row(cx, "Travel time", number(cx, &self.travel, "ms")))
-                    .child(hint(
-                        cx,
-                        "Taken out of the phase too, so it doesn't wrap too often: about 2.9 ms \
-                         per meter to the mic. Keep it the same to compare runs.",
-                    ))
+                .child(hint(
+                    cx,
+                    "Taken out of the phase too, so it doesn't wrap too often: about 2.9 ms per \
+                     meter to the mic. Keep it the same to compare runs.",
+                ))
             })
     }
 }
@@ -881,6 +889,10 @@ impl Render for Setup {
                                             .child(self.render_sweep(cx))
                                             .child(section(cx, "Loopback"))
                                             .child(self.render_loopback(cx))
+                                            .when(self.has_phase_settings(), |this| {
+                                                this.child(section(cx, "Phase"))
+                                                    .child(self.render_phase(cx))
+                                            })
                                     }
                                 }),
                         ),
