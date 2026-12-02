@@ -27,7 +27,7 @@ const WARMUP: Duration = Duration::from_millis(300);
 /// Channels of the simulated device.
 pub const SIMULATED_CHANNELS: u16 = 4;
 /// The latency of the simulated device. The rest of its delays is travel time.
-const SIMULATED_LATENCY_MS: f64 = 115.0;
+pub const SIMULATED_LATENCY_MS: f64 = 115.0;
 
 /// One output or input channel in the setup: whether it takes part and its name.
 #[derive(Clone)]
@@ -48,12 +48,28 @@ pub enum TimeZero {
     Loopback,
 }
 
-/// An output wired back to an input. It plays every sweep too, which tells the latency of the
-/// device.
+/// An output wired back to an input. It plays along with the speakers, which tells the latency
+/// of the device.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Loopback {
     pub output: u16,
     pub input: u16,
+}
+
+impl Loopback {
+    /// For the info of a measurement.
+    pub fn describe(self) -> String {
+        format!(
+            "Loopback from output {} to input {}",
+            self.output + 1,
+            self.input + 1
+        )
+    }
+}
+
+/// What a phase that counts from the loopback counts from, for the info of a measurement.
+pub fn describe_loopback_zero(travel_ms: f64) -> String {
+    format!("Phase from the loopback + {travel_ms:.2} ms")
 }
 
 /// Everything the setup panel lets you choose.
@@ -84,10 +100,13 @@ pub struct Settings {
     pub ir_length_ms: f64,
     /// What the phase counts from, with sweeps.
     pub time_zero: TimeZero,
-    /// Measures the latency, with sweeps.
+    /// Measures the latency.
     pub loopback: Option<Loopback>,
     /// Travel time taken out of the phase after the loopback, see [`TimeZero::Loopback`].
     pub travel_ms: f64,
+    /// Whether the phase of live measurements counts from the loopback, if there is one, rather
+    /// than from the delays found.
+    pub live_from_loopback: bool,
     /// Noise periods averaged per live update.
     pub periods: usize,
 }
@@ -112,6 +131,7 @@ impl Default for Settings {
             time_zero: TimeZero::Speaker(0),
             loopback: None,
             travel_ms: 0.0,
+            live_from_loopback: false,
             periods: 4,
         }
     }
@@ -162,7 +182,7 @@ impl Settings {
                 return Some(format!("Two {kind}s are called “{name}”."));
             }
         }
-        if let Some(loopback) = self.loopback.filter(|_| !self.live) {
+        if let Some(loopback) = self.loopback {
             for (channels, channel, way, kind) in [
                 (&self.outputs, loopback.output, "Output", "speaker"),
                 (&self.inputs, loopback.input, "Input", "microphone"),
@@ -242,6 +262,9 @@ impl Settings {
             sample_rate: f64::from(self.sample_rate),
             level_db: self.level_db,
             periods: self.periods,
+            loopback: self.loopback,
+            travel_ms: (self.live_from_loopback && self.loopback.is_some())
+                .then_some(self.travel_ms),
         }
     }
 }
@@ -366,11 +389,7 @@ impl Request {
             describe_device(self.device.as_ref(), self.sample_rate),
         ];
         if let Some(loopback) = self.loopback {
-            lines.push(format!(
-                "Loopback from output {} to input {}",
-                loopback.output + 1,
-                loopback.input + 1
-            ));
+            lines.push(loopback.describe());
         }
         lines
     }
@@ -388,7 +407,7 @@ impl Request {
 
     fn describe_time_zero(&self) -> String {
         if self.time_zero == TimeZero::Loopback {
-            return format!("Phase from the loopback + {:.2} ms", self.travel * 1000.0);
+            return describe_loopback_zero(self.travel * 1000.0);
         }
         match self.reference() {
             Some(speaker) => format!("Phase from the peak of {speaker}"),
@@ -475,9 +494,10 @@ impl Response {
     }
 
     /// Where the peak is, in samples from the start of `impulse_response`. For a live
-    /// measurement the delay found or given; for one without a phase its start.
+    /// measurement without a loopback the delay found or given; for one without a phase its
+    /// start.
     pub fn peak(&self) -> f64 {
-        if self.coherence.is_some() || !self.origin.has_phase() {
+        if self.coherence.is_some() && self.latency.is_none() || !self.origin.has_phase() {
             self.delay
         } else {
             peak_index(&self.impulse_response) as f64
@@ -706,7 +726,7 @@ pub fn run(request: &Request, cancel: &AtomicBool) -> Result<Outcome, String> {
 /// The latency in samples that the impulse response `ir` of a loopback within `range` (Hz)
 /// tells: where its peak is. `None` if it has no clear peak, like the noise of an input that
 /// nothing is wired to.
-fn loopback_latency(ir: &TimeSignal, range: &Range<f64>) -> Option<usize> {
+pub fn loopback_latency(ir: &TimeSignal, range: &Range<f64>) -> Option<usize> {
     let peak = peak_index(ir);
     // as wide as the peak: a sweep over a narrow range has a wide one
     let half_width = (1.0 / (range.end - range.start)).max(0.005) * ir.sample_rate();
@@ -1158,9 +1178,8 @@ mod tests {
             settings.problem().as_deref(),
             Some("Output 4 is the loopback, it can't be a speaker too.")
         );
-        // live measurements don't use it
         settings.live = true;
-        assert_eq!(settings.problem(), None);
+        assert!(settings.problem().is_some());
         settings.live = false;
         settings.outputs[3].enabled = false;
         // a smaller device
@@ -1169,6 +1188,19 @@ mod tests {
             settings.problem().as_deref(),
             Some("Input 3 is the loopback, it can't be a microphone too.")
         );
+    }
+
+    #[test]
+    fn live_phases_count_from_the_loopback_only_if_there_is_one() {
+        let mut settings = two_by_two(TimeZero::OwnPeak);
+        settings.live_from_loopback = true;
+        settings.travel_ms = 3.0;
+        assert_eq!(settings.live_request().travel_ms, None);
+        settings.set_loopback(true);
+        assert_eq!(settings.live_request().travel_ms, Some(3.0));
+        settings.live_from_loopback = false;
+        assert_eq!(settings.live_request().travel_ms, None);
+        assert_eq!(settings.live_request().loopback, settings.loopback);
     }
 
     #[test]

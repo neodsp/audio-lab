@@ -22,7 +22,10 @@ use audio_lab::signal::{FreqSignal, TimeSignal};
 use num::complex::Complex64;
 
 use crate::curves::Curves;
-use crate::measure::{Lcg, Origin, Response, peak_index, simulated_room};
+use crate::measure::{
+    CLIPPING_LEVEL_DB, Lcg, Loopback, Origin, Response, SIMULATED_LATENCY_MS,
+    describe_loopback_zero, loopback_latency, peak_index, simulated_room,
+};
 
 /// How long after switching speakers the recording still holds the old setting: the
 /// device latency plus the sound's travel time, generously.
@@ -43,6 +46,10 @@ pub struct LiveRequest {
     /// Noise periods averaged per analysis. More are steadier and tell room noise apart
     /// better; fewer follow changes faster.
     pub periods: usize,
+    /// Plays the noise too, whichever speakers are on, and tells the latency.
+    pub loopback: Option<Loopback>,
+    /// The phase counts from this long after the loopback. `None` for the delays found.
+    pub travel_ms: Option<f64>,
 }
 
 impl LiveRequest {
@@ -54,7 +61,7 @@ impl LiveRequest {
     /// How it measures at the level `level_db`, a line each, for the info of a snapshot.
     pub fn describe(&self, level_db: f64) -> Vec<String> {
         let period = period_len(self.sample_rate) as f64 / self.sample_rate;
-        vec![
+        let mut lines = vec![
             format!(
                 "Live, pink noise at {level_db:.0} dBFS, {} period{} averaged ({:.1} s)",
                 self.periods,
@@ -62,7 +69,10 @@ impl LiveRequest {
                 self.periods as f64 * period
             ),
             crate::measure::describe_device(self.device.as_ref(), self.sample_rate),
-        ]
+        ];
+        lines.extend(self.loopback.map(Loopback::describe));
+        lines.extend(self.travel_ms.map(describe_loopback_zero));
+        lines
     }
 }
 
@@ -90,6 +100,9 @@ pub struct Live {
     /// Found from the first analysis and on request, then kept, so changes such as switching
     /// speakers show in the phase. Without it the phase would wrap every few Hz.
     pub delays_ms: Option<Vec<f64>>,
+    /// What the latest analysis found on the loopback, `None` before the first one or without
+    /// a loopback.
+    pub loopback: Option<LoopbackState>,
 }
 
 enum Source {
@@ -110,7 +123,11 @@ impl Live {
             .map(|(channel, _)| *channel)
             .collect();
         let mut noise = NoiseSource::new(&NoiseSourceConfig {
-            outputs: outputs.clone(),
+            outputs: outputs
+                .iter()
+                .copied()
+                .chain(request.loopback.map(|l| l.output))
+                .collect(),
             period,
             gain: db_to_gain(request.level_db),
             sample_rate: request.sample_rate,
@@ -135,7 +152,13 @@ impl Live {
                     (request.periods * period) as f64 / request.sample_rate,
                 );
                 let config = LiveSessionConfig {
-                    inputs: request.mics.iter().map(|(channel, _)| *channel).collect(),
+                    // the loopback last
+                    inputs: request
+                        .mics
+                        .iter()
+                        .map(|(channel, _)| *channel)
+                        .chain(request.loopback.map(|l| l.input))
+                        .collect(),
                     num_output_channels: noise.num_output_channels(),
                     sample_rate: request.sample_rate,
                     history: averaged + Duration::from_secs(2),
@@ -167,6 +190,7 @@ impl Live {
             period,
             changed: Instant::now(),
             delays_ms: None,
+            loopback: None,
         })
     }
 
@@ -240,6 +264,9 @@ impl Live {
                 .map(|(_, name)| name.clone())
                 .collect(),
             delays_ms: self.delays_ms.clone(),
+            has_loopback: self.request.loopback.is_some(),
+            latency: self.loopback.and_then(|l| l.latency),
+            travel_ms: self.request.travel_ms,
             range: self.request.range(),
             smoothings,
         })
@@ -285,9 +312,22 @@ pub struct Recording {
     speakers: String,
     mics: Vec<String>,
     delays_ms: Option<Vec<f64>>,
+    /// Whether the last input is a loopback.
+    has_loopback: bool,
+    /// The latency the loopback told last, in samples.
+    latency: Option<usize>,
+    travel_ms: Option<f64>,
     range: (f64, f64),
     /// The smoothings to compute the curves for, one per frequency plot unless they agree.
     smoothings: Vec<Option<f64>>,
+}
+
+/// What a loopback told.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct LoopbackState {
+    /// In samples, `None` without a clear signal.
+    pub latency: Option<usize>,
+    pub clips: bool,
 }
 
 /// One response per mic, and the delays that were taken out of the phase.
@@ -297,6 +337,8 @@ pub struct Analysis {
     /// here so the UI thread doesn't have to.
     pub curves: Vec<Vec<Curves>>,
     pub delays_ms: Vec<f64>,
+    /// `None` without a loopback.
+    pub loopback: Option<LoopbackState>,
     /// Whether the delays were found in this recording, rather than given.
     pub found_delays: bool,
 }
@@ -312,7 +354,19 @@ pub fn analyze(recording: Recording) -> Result<Analysis, String> {
         .map_err(|error| error.to_string())?;
 
     let sample_rate = response.sample_rate();
+    let loopback = recording.has_loopback.then(|| {
+        let index = recording.mics.len();
+        let ir = freq_channel(&response, index).to_time();
+        let peak = peak_level(&snapshot.inputs, index);
+        LoopbackState {
+            latency: loopback_latency(&ir, &(0.0..sample_rate / 2.0))
+                .map(|found| steady(found, recording.latency)),
+            clips: 20.0 * peak.log10() >= CLIPPING_LEVEL_DB,
+        }
+    });
+    let latency = loopback.and_then(|l| l.latency);
     let mut analysis = Analysis {
+        loopback,
         responses: Vec::new(),
         curves: Vec::new(),
         delays_ms: Vec::new(),
@@ -326,12 +380,13 @@ pub fn analyze(recording: Recording) -> Result<Analysis, String> {
             Some(delays) => delays.get(index).copied().unwrap_or(0.0),
             None => peak_index(&impulse_response) as f64 / sample_rate * 1000.0,
         };
-        let peak = snapshot
-            .inputs
-            .channel(index)
-            .iter()
-            .fold(1e-12f64, |m, s| m.max(s.abs()));
-        let frequency_response = without_delay(&single, delay_ms);
+        // where the phase counts from: the loopback, if it should and told the latency
+        let zero_ms = match (recording.travel_ms, latency) {
+            (Some(travel_ms), Some(latency)) => latency as f64 / sample_rate * 1000.0 + travel_ms,
+            _ => delay_ms,
+        };
+        let peak = peak_level(&snapshot.inputs, index);
+        let frequency_response = without_delay(&single, zero_ms);
         let coherence = freq_channel(&coherence, index);
         analysis.curves.push(
             recording
@@ -353,9 +408,9 @@ pub fn analyze(recording: Recording) -> Result<Analysis, String> {
             origin: Origin::Measured,
             impulse_response,
             start: 0,
-            latency: None,
+            latency,
             frequency_response,
-            delay: delay_ms / 1000.0 * sample_rate,
+            delay: zero_ms / 1000.0 * sample_rate,
             coherence: Some(coherence),
             peak_db: Some(20.0 * peak.log10()),
             room: None,
@@ -363,6 +418,23 @@ pub fn analyze(recording: Recording) -> Result<Analysis, String> {
         analysis.delays_ms.push(delay_ms);
     }
     Ok(analysis)
+}
+
+/// The latency `found`, or the one `before` if it is within a sample of it: between two samples,
+/// noise would make it jump to and fro, and the phase with it. A larger change is a real one,
+/// e.g. after a dropout.
+fn steady(found: usize, before: Option<usize>) -> usize {
+    before
+        .filter(|before| before.abs_diff(found) <= 1)
+        .unwrap_or(found)
+}
+
+/// The largest magnitude in a channel of `signal`.
+fn peak_level(signal: &TimeSignal, channel: usize) -> f64 {
+    signal
+        .channel(channel)
+        .iter()
+        .fold(1e-12f64, |m, s| m.max(s.abs()))
 }
 
 /// One channel of `signal` as a signal of its own.
@@ -435,6 +507,8 @@ struct Simulation {
     heard: Vec<Vec<Vec<f64>>>,
     controls: NoiseControls,
     playing: Arc<[AtomicBool]>,
+    /// The latency in samples if there is a loopback, the last input then.
+    loopback: Option<usize>,
     sample_rate: f64,
     started: Instant,
     background: Lcg,
@@ -485,6 +559,9 @@ impl Simulation {
             heard,
             controls,
             playing,
+            loopback: request
+                .loopback
+                .map(|_| (SIMULATED_LATENCY_MS / 1000.0 * sample_rate) as usize),
             sample_rate,
             started: Instant::now(),
             background: Lcg(1),
@@ -509,8 +586,8 @@ impl Simulation {
             .map(|playing| playing.load(Ordering::Relaxed))
             .collect();
         let num_mics = self.heard.first().map_or(0, Vec::len);
-        let mut inputs = Array2::zeros((num_mics, n));
-        for (mic, mut row) in inputs.rows_mut().into_iter().enumerate() {
+        let mut inputs = Array2::zeros((num_mics + usize::from(self.loopback.is_some()), n));
+        for (mic, mut row) in inputs.rows_mut().into_iter().take(num_mics).enumerate() {
             for (i, sample) in row.iter_mut().enumerate() {
                 let at = (start + i) % len;
                 let sound: f64 = self
@@ -521,6 +598,12 @@ impl Simulation {
                     .map(|(heard, _)| heard[mic][at])
                     .sum();
                 *sample = gain * sound + 1e-4 * self.background.next();
+            }
+        }
+        if let Some(latency) = self.loopback {
+            for (i, sample) in inputs.row_mut(num_mics).iter_mut().enumerate() {
+                let at = (start + i + len - latency % len) % len;
+                *sample = 0.9 * gain * self.noise[at] + 1e-4 * self.background.next();
             }
         }
         let reference =
@@ -547,6 +630,8 @@ mod tests {
             sample_rate: 48_000.0,
             level_db: -20.0,
             periods: 4,
+            loopback: None,
+            travel_ms: None,
         }
     }
 
@@ -601,6 +686,83 @@ mod tests {
         for hz in [100.0, 1000.0, 10_000.0] {
             assert!(curves.trusted(hz, 0.9), "{hz} Hz");
         }
+    }
+
+    #[test]
+    fn a_loopback_tells_the_latency_and_can_be_time_zero() {
+        let latency = (SIMULATED_LATENCY_MS * 48.0) as usize;
+        let with = |travel_ms| LiveRequest {
+            loopback: Some(Loopback {
+                output: 3,
+                input: 3,
+            }),
+            travel_ms,
+            ..request(&[0])
+        };
+        // told, but the phase counts from the delays found
+        let mut live = running(with(None), 5.0);
+        let analysis = analyze(live.take(vec![None]).unwrap()).unwrap();
+        assert_eq!(
+            analysis.loopback,
+            Some(LoopbackState {
+                latency: Some(latency),
+                clips: false
+            })
+        );
+        assert_eq!(analysis.responses.len(), 2, "the loopback isn't a mic");
+        let first = &analysis.responses[0];
+        assert_eq!(first.latency, Some(latency));
+        assert!((first.delay - analysis.delays_ms[0] * 48.0).abs() < 1e-6);
+        // 5 ms of travel
+        let travel_ms = (first.start_time() + first.peak()) / 48.0;
+        assert!((travel_ms - 5.0).abs() < 0.2, "{travel_ms}");
+
+        // or from 4 ms after the loopback, at every mic, also with no speaker on
+        let mut live = running(with(Some(4.0)), 5.0);
+        for on in [true, false] {
+            live.playing[0].store(on, Ordering::Relaxed);
+            let analysis = analyze(live.take(vec![None]).unwrap()).unwrap();
+            for response in &analysis.responses {
+                assert_eq!(response.latency, Some(latency));
+                assert!((response.start_time() + response.delay - 192.0).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_loopback_signal_the_delays_found_count() {
+        let mut live = running(
+            LiveRequest {
+                loopback: Some(Loopback {
+                    output: 3,
+                    input: 3,
+                }),
+                travel_ms: Some(4.0),
+                ..request(&[0])
+            },
+            5.0,
+        );
+        let mut recording = live.take(vec![None]).unwrap();
+        // nothing wired to the input: only its noise
+        let mut noise = Lcg(3);
+        let mut data = recording.snapshot.inputs.time_data().to_owned();
+        for sample in data.row_mut(2) {
+            *sample = 1e-4 * noise.next();
+        }
+        recording.snapshot.inputs = TimeSignal::new(data, 48_000.0).unwrap();
+        let analysis = analyze(recording).unwrap();
+        assert_eq!(analysis.loopback.unwrap().latency, None);
+        let response = &analysis.responses[0];
+        assert_eq!(response.latency, None);
+        assert!((response.delay - analysis.delays_ms[0] * 48.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_latency_is_steady_but_follows_real_changes() {
+        assert_eq!(steady(5520, None), 5520);
+        assert_eq!(steady(5521, Some(5520)), 5520);
+        assert_eq!(steady(5519, Some(5520)), 5520);
+        assert_eq!(steady(6000, Some(5520)), 6000);
     }
 
     #[test]

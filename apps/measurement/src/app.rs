@@ -152,7 +152,7 @@ impl Tab {
             Tab::Impulse => {
                 "What the microphone picks up when the speaker plays a single, very short click, \
                  over the time since the recording started, or since the sound left the sound \
-                 card for sweeps with a loopback. The tall first peak is the direct \
+                 card if there is a loopback. The tall first peak is the direct \
                  sound, the smaller ones after it are reflections from walls, floor and ceiling, \
                  and then the reverb dies away."
             }
@@ -173,8 +173,8 @@ impl Tab {
                 "Use it to match speakers and subwoofers at the crossover: where both play, \
                  their phase should be close, else they partly cancel. That only works with \
                  curves that share a time zero: sweeps of one run at one mic, counted from the \
-                 same speaker, sweeps counted from the loopback with the same travel time, or \
-                 live curves with the same delay. From its own peak each, the \
+                 same speaker, live curves of one run with the same delay, or any counted \
+                 from the loopback with the same travel time. From its own peak each, the \
                  delay between the speakers is missing. A speaker wired the wrong way round is \
                  180° off. Read it with the magnitude: where the level is low, the \
                  phase is mostly noise. Power and dB averages have no phase and aren't shown."
@@ -1146,6 +1146,7 @@ impl MeasurementApp {
             }
         };
         run.error = None;
+        run.live.loopback = analysis.loopback;
         // an analysis that started before "Find delays" still has the old ones
         if run.live.delays_ms.is_none() && analysis.found_delays {
             run.live.delays_ms = Some(analysis.delays_ms);
@@ -2729,7 +2730,16 @@ impl MeasurementApp {
             .children(run.group.measurements.iter().enumerate().map(|(index, m)| {
                 let peak = m.response.peak_db.unwrap_or(f64::NEG_INFINITY);
                 let clipping = m.response.clips();
-                let delay = delays.and_then(|delays| delays.get(index));
+                // when the sound arrives after the loopback, or else the delay found
+                let response = &m.response;
+                let delay = match response.latency {
+                    Some(_) => Some(
+                        (response.start_time() + response.peak())
+                            / response.impulse_response.sample_rate()
+                            * 1000.0,
+                    ),
+                    None => delays.and_then(|delays| delays.get(index)).copied(),
+                };
                 h_flex()
                     .gap_2()
                     .text_xs()
@@ -2746,6 +2756,28 @@ impl MeasurementApp {
                         format!("peak {peak:.1} dBFS")
                     })
             }))
+            .when_some(live.loopback, |this, loopback| {
+                let (text, problem) = match loopback.latency {
+                    _ if loopback.clips => ("clipping!".to_string(), true),
+                    Some(latency) => {
+                        let ms = latency as f64 / live.request.sample_rate * 1000.0;
+                        (format!("latency {ms:.2} ms"), false)
+                    }
+                    None => ("no signal".to_string(), true),
+                };
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(if problem {
+                            palette::warning(cx)
+                        } else {
+                            palette::text_muted(cx)
+                        })
+                        .child(div().flex_1().child("Loopback"))
+                        .child(text),
+                )
+            })
             .when(
                 run.status.dropouts > 0 || run.status.lost_frames > 0,
                 |this| {
@@ -2784,6 +2816,11 @@ impl MeasurementApp {
                             .xsmall()
                             .icon(gpui_kit::assets::IconName::Crosshair)
                             .label("Find delays")
+                            // the phase counts from the loopback instead
+                            .disabled(
+                                live.request.travel_ms.is_some()
+                                    && live.loopback.is_some_and(|l| l.latency.is_some()),
+                            )
                             .tooltip(
                                 "Take each mic's delay from the peak of its impulse response \
                                  and keep it, so changes show in the phase",

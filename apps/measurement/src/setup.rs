@@ -756,9 +756,9 @@ impl Setup {
                 .child(row(cx, "Input", Select::new(&self.loopback_input).small()))
                 .child(hint(
                     cx,
-                    "Plays every sweep too and takes the device latency out. Connect no \
-                         speaker to this output, switch phantom power off on this input, and \
-                         start with a low gain.",
+                    "Plays along and takes the device latency out. Connect no speaker to \
+                     this output, switch phantom power off on this input, and start with \
+                     a low gain.",
                 ))
             })
     }
@@ -784,23 +784,45 @@ impl Setup {
     }
 
     /// Whether there is a choice what the phase counts from: a single speaker's own peak is the
-    /// only time zero there is, without a loopback.
+    /// only time zero there is, without a loopback. Live, it is the delays found without one.
     fn has_phase_settings(&self) -> bool {
         let several = self.settings.outputs.iter().filter(|c| c.enabled).count() > 1;
-        several || self.settings.loopback.is_some()
+        several && !self.settings.live || self.settings.loopback.is_some()
     }
 
     /// What the phase counts from, below the loopback that adds to the choice.
-    fn render_phase(&self, cx: &App) -> impl IntoElement {
+    fn render_phase(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let live = self.settings.live;
+        let from_loopback = if live {
+            self.settings.live_from_loopback
+        } else {
+            self.settings.time_zero() == TimeZero::Loopback
+        };
         v_flex()
             .gap_2()
-            .child(row(cx, "Time zero", Select::new(&self.time_zero).small()))
-            .child(hint(
-                cx,
-                "The phase counts from here. Choose a speaker to compare the phase between \
-                 speakers of this run, e.g. a main speaker and a sub.",
-            ))
-            .when(self.settings.time_zero() == TimeZero::Loopback, |this| {
+            .map(|this| {
+                if live {
+                    this.child(
+                        Checkbox::new("live-from-loopback")
+                            .small()
+                            .label("Phase from the loopback")
+                            .checked(self.settings.live_from_loopback)
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.settings.live_from_loopback = *checked;
+                                cx.notify();
+                            })),
+                    )
+                } else {
+                    this.child(row(cx, "Time zero", Select::new(&self.time_zero).small()))
+                        .child(hint(
+                            cx,
+                            "The phase counts from here. Choose a speaker to compare the \
+                             phase between speakers of this run, e.g. a main speaker and a \
+                             sub.",
+                        ))
+                }
+            })
+            .when(from_loopback, |this| {
                 this.child(row(cx, "Travel time", number(cx, &self.travel, "ms")))
                 .child(hint(
                     cx,
@@ -887,13 +909,13 @@ impl Render for Setup {
                                     } else {
                                         this.child(section(cx, "Sweep"))
                                             .child(self.render_sweep(cx))
-                                            .child(section(cx, "Loopback"))
-                                            .child(self.render_loopback(cx))
-                                            .when(self.has_phase_settings(), |this| {
-                                                this.child(section(cx, "Phase"))
-                                                    .child(self.render_phase(cx))
-                                            })
                                     }
+                                })
+                                .child(section(cx, "Loopback"))
+                                .child(self.render_loopback(cx))
+                                .when(self.has_phase_settings(), |this| {
+                                    this.child(section(cx, "Phase"))
+                                        .child(self.render_phase(cx))
                                 }),
                         ),
                 ),
