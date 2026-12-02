@@ -150,10 +150,18 @@ pub fn average(responses: &[Response], method: Method) -> Result<Response, Strin
         delay,
         impulse_response,
         start,
+        latency: mean_latency(responses),
         coherence: None,
         peak_db: None,
         room: average_room(responses.iter().filter_map(|r| r.room.as_ref())),
     })
+}
+
+/// The mean latency of `responses`, if a loopback told that of all of them.
+fn mean_latency(responses: &[Response]) -> Option<usize> {
+    let latencies: Vec<usize> = responses.iter().map(|r| r.latency).collect::<Option<_>>()?;
+    let mean = latencies.iter().sum::<usize>() as f64 / latencies.len().max(1) as f64;
+    Some(mean.round() as usize)
 }
 
 /// The power or dB average of the magnitudes, as a minimum phase impulse response.
@@ -244,12 +252,19 @@ fn vector_average(responses: &[Response], longest: usize) -> (TimeSignal, f64) {
 /// Peak times further apart than this, in ms, aren't repeats at one position.
 const REPEAT_SPREAD_MS: f64 = 1.0;
 
-/// How far apart the peaks of `responses` are, in ms, latency included: within a fraction of
+/// How far apart the peaks of `responses` are, in ms, latency included unless a loopback told
+/// that of all of them: within a fraction of
 /// a millisecond for repeats at one position.
 pub fn peak_spread_ms(responses: &[Response]) -> f64 {
-    let times = responses
-        .iter()
-        .map(|r| (r.start as f64 + r.peak()) / r.impulse_response.sample_rate() * 1000.0);
+    let known = responses.iter().all(|r| r.latency.is_some());
+    let times = responses.iter().map(|r| {
+        let start = if known {
+            r.start_time()
+        } else {
+            r.start as f64
+        };
+        (start + r.peak()) / r.impulse_response.sample_rate() * 1000.0
+    });
     let (low, high) = times.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), t| {
         (low.min(t), high.max(t))
     });
@@ -471,6 +486,7 @@ mod tests {
             delay,
             impulse_response,
             start: 1000,
+            latency: None,
             coherence: None,
             peak_db: None,
             room: None,
@@ -618,6 +634,20 @@ mod tests {
         // aligned at the peaks all the same
         let difference = gain_db(&average, &ir, 1000.0);
         assert!(difference.abs() < 0.1, "{difference} dB");
+    }
+
+    #[test]
+    fn repeats_with_another_latency_are_repeats_if_a_loopback_told_it() {
+        let ir = room_ir();
+        let mut pair = [response(&ir, 1.0, 0), response(&ir, 1.0, 0)];
+        pair[1].start += 480;
+        assert!((peak_spread_ms(&pair) - 10.0).abs() < 1e-9);
+        assert_eq!(average(&pair, Method::Vector).unwrap().latency, None);
+        pair[0].latency = Some(500);
+        pair[1].latency = Some(980);
+        assert!(peak_spread_ms(&pair) < 1e-9);
+        let average = average(&pair, Method::Vector).unwrap();
+        assert_eq!(average.start_time(), pair[0].start_time());
     }
 
     #[test]

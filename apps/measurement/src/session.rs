@@ -89,6 +89,9 @@ struct MeasurementFile {
     impulse_response: String,
     /// Where the impulse response starts in the recording, in samples.
     start: usize,
+    /// The latency in samples, if a loopback told it.
+    #[serde(default)]
+    latency: Option<usize>,
     /// The delay taken out of the phase, in samples from the start of the impulse response.
     delay: f64,
     peak_db: Option<f64>,
@@ -233,6 +236,7 @@ pub fn save(dir: &Path, folders: &[Folder]) -> Result<(), String> {
                 color: saved.color,
                 impulse_response: ir_name,
                 start: response.start,
+                latency: response.latency,
                 delay: response.delay,
                 peak_db: response.peak_db,
                 coherence,
@@ -358,6 +362,7 @@ fn load_measurement(dir: &Path, m: MeasurementFile) -> Result<Saved, String> {
         delay: m.delay,
         impulse_response,
         start: m.start,
+        latency: m.latency,
         coherence,
         peak_db: m.peak_db,
         room: m.room.map(Into::into),
@@ -582,6 +587,11 @@ mod tests {
         live.origin = Origin::Average(crate::average::Method::Power);
         responses.push(live);
         responses[1].origin = Origin::Imported;
+        responses[0].latency = Some(5520);
+        // a time zero before the impulse response
+        responses[0].delay = -12.5;
+        responses[0].frequency_response =
+            response_without_delay(&responses[0].impulse_response, -12.5);
         let folders = vec![
             Folder {
                 name: "Living room".into(),
@@ -618,6 +628,7 @@ mod tests {
             assert_eq!((&a.speaker, &a.mic), (&b.speaker, &b.mic));
             assert_eq!(a.origin, b.origin);
             assert_eq!(a.start, b.start);
+            assert_eq!((a.latency, a.delay), (b.latency, b.delay));
             assert_eq!(a.peak_db, b.peak_db);
             assert_eq!(before.notes, after.notes);
             assert_eq!(before.visible, after.visible);

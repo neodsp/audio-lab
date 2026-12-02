@@ -18,7 +18,7 @@ use gpui_kit::*;
 
 use crate::devices::{self, DeviceList};
 use crate::live::{LiveRequest, period_len};
-use crate::measure::{self, Channel, Request, Settings, TimeZero, is_marked, same_name};
+use crate::measure::{self, Channel, Loopback, Request, Settings, TimeZero, is_marked, same_name};
 use crate::theme::palette;
 
 /// Width of the labels in front of the controls.
@@ -88,6 +88,10 @@ pub struct Setup {
     ir_length: Entity<InputState>,
     /// What the phase of the sweeps counts from.
     time_zero: ChoiceState<TimeZero>,
+    loopback_output: ChoiceState<u16>,
+    loopback_input: ChoiceState<u16>,
+    /// Taken out of the phase after the loopback.
+    travel: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
     _scan: Option<Task<()>>,
 }
@@ -236,6 +240,33 @@ impl Setup {
             cx,
         );
 
+        let travel = number(
+            settings.travel_ms,
+            |s, v| s.travel_ms = v.clamp(0.0, 1_000.0),
+            window,
+            cx,
+        );
+
+        let mut loopback_select =
+            |set: fn(&mut Loopback, u16), window: &mut Window, cx: &mut Context<Self>| {
+                let select = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
+                subscriptions.push(cx.subscribe(
+                    &select,
+                    move |this, _, event: &SelectEvent<_>, cx| {
+                        let SelectEvent::Confirm(Some(channel)) = event else {
+                            return;
+                        };
+                        if let Some(loopback) = &mut this.settings.loopback {
+                            set(loopback, *channel);
+                        }
+                        cx.notify();
+                    },
+                ));
+                select
+            };
+        let loopback_output = loopback_select(|l, channel| l.output = channel, window, cx);
+        let loopback_input = loopback_select(|l, channel| l.input = channel, window, cx);
+
         let time_zero = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
         subscriptions.push(
             cx.subscribe(&time_zero, |this, _, event: &SelectEvent<_>, cx| {
@@ -269,6 +300,9 @@ impl Setup {
             tail,
             ir_length,
             time_zero,
+            loopback_output,
+            loopback_input,
+            travel,
             _subscriptions: subscriptions,
             _scan: None,
         };
@@ -444,14 +478,43 @@ impl Setup {
         });
     }
 
-    /// Offers the speakers that take part as time zero.
+    /// Offers the channels for the loopback, and the speakers that take part and the loopback
+    /// as time zero.
     fn update_time_zero(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chosen = self.settings.time_zero();
-        let choices = time_zero_choices(&self.settings.outputs);
+        let choices = time_zero_choices(&self.settings.outputs, self.settings.loopback.is_some());
         self.time_zero.update(cx, |select, cx| {
             select.set_items(choices, window, cx);
             select.set_selected_value(&chosen, window, cx);
         });
+        let Some(loopback) = self.settings.loopback else {
+            return;
+        };
+        for (select, way, channels, chosen) in [
+            (
+                &self.loopback_output,
+                "Output",
+                &self.settings.outputs,
+                loopback.output,
+            ),
+            (
+                &self.loopback_input,
+                "Input",
+                &self.settings.inputs,
+                loopback.input,
+            ),
+        ] {
+            let choices: Vec<Choice<u16>> = (0..channels.len() as u16)
+                .map(|channel| Choice {
+                    title: format!("{way} {}", channel + 1).into(),
+                    value: channel,
+                })
+                .collect();
+            select.update(cx, |select, cx| {
+                select.set_items(choices, window, cx);
+                select.set_selected_value(&chosen, window, cx);
+            });
+        }
     }
 
     /// Matches the speakers and microphones to the chosen devices.
@@ -670,9 +733,37 @@ impl Setup {
             )
     }
 
+    fn render_loopback(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .gap_2()
+            .child(
+                Checkbox::new("loopback")
+                    .small()
+                    .label("An output is wired back to an input")
+                    .checked(self.settings.loopback.is_some())
+                    .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                        this.settings.set_loopback(*checked);
+                        this.update_time_zero(window, cx);
+                        cx.notify();
+                    })),
+            )
+            .when(self.settings.loopback.is_some(), |this| {
+                this.child(row(
+                    cx,
+                    "Output",
+                    Select::new(&self.loopback_output).small(),
+                ))
+                .child(row(cx, "Input", Select::new(&self.loopback_input).small()))
+                .child(hint(
+                    cx,
+                    "Plays every sweep too and takes the device latency out. Connect no \
+                         speaker to this output, switch phantom power off on this input, and \
+                         start with a low gain.",
+                ))
+            })
+    }
+
     fn render_sweep(&self, cx: &App) -> impl IntoElement {
-        // a single speaker's own peak is the only time zero there is
-        let several = self.settings.outputs.iter().filter(|c| c.enabled).count() > 1;
         v_flex()
             .gap_2()
             .child(row(
@@ -690,13 +781,32 @@ impl Setup {
                 cx,
                 "The tail is recorded after each sweep: longer than the latency plus the reverb.",
             ))
-            .when(several, |this| {
-                this.child(row(cx, "Time zero", Select::new(&self.time_zero).small()))
-                    .child(hint(
-                        cx,
-                        "The phase counts from here. Choose a speaker to compare the phase between \
-                     speakers, e.g. a main speaker and a sub.",
-                    ))
+    }
+
+    /// Whether there is a choice what the phase counts from: a single speaker's own peak is the
+    /// only time zero there is, without a loopback.
+    fn has_phase_settings(&self) -> bool {
+        let several = self.settings.outputs.iter().filter(|c| c.enabled).count() > 1;
+        several || self.settings.loopback.is_some()
+    }
+
+    /// What the phase counts from, below the loopback that adds to the choice.
+    fn render_phase(&self, cx: &App) -> impl IntoElement {
+        v_flex()
+            .gap_2()
+            .child(row(cx, "Time zero", Select::new(&self.time_zero).small()))
+            .child(hint(
+                cx,
+                "The phase counts from here. Choose a speaker to compare the phase between \
+                 speakers of this run, e.g. a main speaker and a sub.",
+            ))
+            .when(self.settings.time_zero() == TimeZero::Loopback, |this| {
+                this.child(row(cx, "Travel time", number(cx, &self.travel, "ms")))
+                .child(hint(
+                    cx,
+                    "Taken out of the phase too, so it doesn't wrap too often: about 2.9 ms per \
+                     meter to the mic. Keep it the same to compare runs.",
+                ))
             })
     }
 }
@@ -777,6 +887,12 @@ impl Render for Setup {
                                     } else {
                                         this.child(section(cx, "Sweep"))
                                             .child(self.render_sweep(cx))
+                                            .child(section(cx, "Loopback"))
+                                            .child(self.render_loopback(cx))
+                                            .when(self.has_phase_settings(), |this| {
+                                                this.child(section(cx, "Phase"))
+                                                    .child(self.render_phase(cx))
+                                            })
                                     }
                                 }),
                         ),
@@ -879,9 +995,9 @@ fn averaging_choices(sample_rate: u32) -> Vec<Choice<usize>> {
         .collect()
 }
 
-/// What the phase can count from: the peak of one of the speakers that take part, or each
-/// response's own.
-fn time_zero_choices(outputs: &[Channel]) -> Vec<Choice<TimeZero>> {
+/// What the phase can count from: the peak of one of the speakers that take part, each
+/// response's own, or the loopback if there is one.
+fn time_zero_choices(outputs: &[Channel], loopback: bool) -> Vec<Choice<TimeZero>> {
     let speakers = outputs
         .iter()
         .enumerate()
@@ -894,7 +1010,11 @@ fn time_zero_choices(outputs: &[Channel]) -> Vec<Choice<TimeZero>> {
         title: "Each response's own peak".into(),
         value: TimeZero::OwnPeak,
     };
-    speakers.chain([own]).collect()
+    let loopback = loopback.then(|| Choice {
+        title: "Loopback".into(),
+        value: TimeZero::Loopback,
+    });
+    speakers.chain([own]).chain(loopback).collect()
 }
 
 /// The sweep lengths to choose from at `sample_rate`, as powers of two.
@@ -1039,7 +1159,7 @@ mod tests {
         settings.sync_channels(3, 1);
         settings.outputs[2].enabled = true;
         settings.outputs[2].name = "Sub".into();
-        let choices = time_zero_choices(&settings.outputs);
+        let choices = time_zero_choices(&settings.outputs, false);
         let titles: Vec<&str> = choices.iter().map(|c| c.title.as_ref()).collect();
         assert_eq!(
             titles,
@@ -1050,6 +1170,8 @@ mod tests {
             ]
         );
         assert_eq!(choices[1].value, TimeZero::Speaker(2));
+        let choices = time_zero_choices(&settings.outputs, true);
+        assert_eq!(choices.last().unwrap().value, TimeZero::Loopback);
     }
 
     #[test]

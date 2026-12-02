@@ -10,7 +10,9 @@ use audio_lab::dsp::{ConvolveMode, DeconvolutionConfig, convolve, deconvolve, wi
 use audio_lab::signal::measure::{SequenceConfig, Step};
 use audio_lab::signal::ndarray::{Array2, Axis};
 use audio_lab::signal::playback::{DeviceConfig, play_and_record_cancellable};
-use audio_lab::signal::{FreqSignal, SweepConfig, SweepType, TimeSignal, generate_sweep};
+use audio_lab::signal::{
+    FreqSignal, SweepConfig, SweepType, TimeSignal, generate_sweep, join_time_signals,
+};
 use chrono::{DateTime, Local};
 use num::complex::Complex64;
 
@@ -24,6 +26,8 @@ use crate::room::{self, RoomAcoustics};
 const WARMUP: Duration = Duration::from_millis(300);
 /// Channels of the simulated device.
 pub const SIMULATED_CHANNELS: u16 = 4;
+/// The latency of the simulated device. The rest of its delays is travel time.
+const SIMULATED_LATENCY_MS: f64 = 115.0;
 
 /// One output or input channel in the setup: whether it takes part and its name.
 #[derive(Clone)]
@@ -39,6 +43,17 @@ pub enum TimeZero {
     OwnPeak,
     /// At each mic, the peak of the speaker on this output, for all speakers.
     Speaker(u16),
+    /// When the sound left the sound card, as the [`Loopback`] tells, plus the travel time set:
+    /// the same in every run.
+    Loopback,
+}
+
+/// An output wired back to an input. It plays every sweep too, which tells the latency of the
+/// device.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Loopback {
+    pub output: u16,
+    pub input: u16,
 }
 
 /// Everything the setup panel lets you choose.
@@ -69,6 +84,10 @@ pub struct Settings {
     pub ir_length_ms: f64,
     /// What the phase counts from, with sweeps.
     pub time_zero: TimeZero,
+    /// Measures the latency, with sweeps.
+    pub loopback: Option<Loopback>,
+    /// Travel time taken out of the phase after the loopback, see [`TimeZero::Loopback`].
+    pub travel_ms: f64,
     /// Noise periods averaged per live update.
     pub periods: usize,
 }
@@ -91,6 +110,8 @@ impl Default for Settings {
             tail_ms: 1500.0,
             ir_length_ms: 500.0,
             time_zero: TimeZero::Speaker(0),
+            loopback: None,
+            travel_ms: 0.0,
             periods: 4,
         }
     }
@@ -102,6 +123,19 @@ impl Settings {
     pub fn sync_channels(&mut self, num_outputs: u16, num_inputs: u16) {
         resize(&mut self.outputs, num_outputs, "Speaker");
         resize(&mut self.inputs, num_inputs, "Mic");
+        if let Some(loopback) = &mut self.loopback {
+            loopback.output = loopback.output.min(num_outputs.saturating_sub(1));
+            loopback.input = loopback.input.min(num_inputs.saturating_sub(1));
+        }
+    }
+
+    /// Switches the loopback on, on the last channels, or off.
+    pub fn set_loopback(&mut self, on: bool) {
+        let last = |channels: &[Channel]| channels.len().saturating_sub(1) as u16;
+        self.loopback = on.then(|| Loopback {
+            output: last(&self.outputs),
+            input: last(&self.inputs),
+        });
     }
 
     pub fn sweep_len(&self) -> usize {
@@ -128,6 +162,22 @@ impl Settings {
                 return Some(format!("Two {kind}s are called “{name}”."));
             }
         }
+        if let Some(loopback) = self.loopback.filter(|_| !self.live) {
+            for (channels, channel, way, kind) in [
+                (&self.outputs, loopback.output, "Output", "speaker"),
+                (&self.inputs, loopback.input, "Input", "microphone"),
+            ] {
+                if channels
+                    .get(usize::from(channel))
+                    .is_some_and(|c| c.enabled)
+                {
+                    return Some(format!(
+                        "{way} {} is the loopback, it can't be a {kind} too.",
+                        channel + 1
+                    ));
+                }
+            }
+        }
         let nyquist = f64::from(self.sample_rate) / 2.0;
         if !self.live
             && !(self.freq_low > 0.0 && self.freq_low < self.freq_high && self.freq_high <= nyquist)
@@ -148,14 +198,16 @@ impl Settings {
         })
     }
 
-    /// The time zero chosen. A speaker that doesn't take part is replaced by the first that
-    /// does.
+    /// The time zero chosen. A speaker that doesn't take part, or a loopback that is off, is
+    /// replaced by the first speaker that takes part.
     pub fn time_zero(&self) -> TimeZero {
-        let TimeZero::Speaker(chosen) = self.time_zero else {
-            return self.time_zero;
-        };
         let speakers = enabled(&self.outputs);
-        if speakers.iter().any(|(output, _)| *output == chosen) {
+        let available = match self.time_zero {
+            TimeZero::OwnPeak => true,
+            TimeZero::Speaker(chosen) => speakers.iter().any(|(output, _)| *output == chosen),
+            TimeZero::Loopback => self.loopback.is_some(),
+        };
+        if available {
             return self.time_zero;
         }
         speakers
@@ -176,6 +228,8 @@ impl Settings {
             tail: Duration::from_secs_f64(self.tail_ms / 1000.0),
             ir_length: self.ir_length_ms / 1000.0,
             time_zero: self.time_zero(),
+            loopback: self.loopback,
+            travel: self.travel_ms / 1000.0,
         }
     }
 
@@ -274,6 +328,9 @@ pub struct Request {
     /// Seconds.
     ir_length: f64,
     time_zero: TimeZero,
+    loopback: Option<Loopback>,
+    /// Seconds.
+    travel: f64,
 }
 
 impl Request {
@@ -292,7 +349,7 @@ impl Request {
 
     /// How it measures, a line each, for the info of the measurement.
     pub fn describe(&self) -> Vec<String> {
-        vec![
+        let mut lines = vec![
             format!(
                 "Sweep of {:.1} s, {:.0}–{:.0} Hz, {:.0} dBFS",
                 self.sweep_len as f64 / self.sample_rate,
@@ -307,7 +364,15 @@ impl Request {
             ),
             self.describe_time_zero(),
             describe_device(self.device.as_ref(), self.sample_rate),
-        ]
+        ];
+        if let Some(loopback) = self.loopback {
+            lines.push(format!(
+                "Loopback from output {} to input {}",
+                loopback.output + 1,
+                loopback.input + 1
+            ));
+        }
+        lines
     }
 
     /// The name of the speaker the phase counts from, if it does.
@@ -322,6 +387,9 @@ impl Request {
     }
 
     fn describe_time_zero(&self) -> String {
+        if self.time_zero == TimeZero::Loopback {
+            return format!("Phase from the loopback + {:.2} ms", self.travel * 1000.0);
+        }
         match self.reference() {
             Some(speaker) => format!("Phase from the peak of {speaker}"),
             None => "Phase from each response's own peak".into(),
@@ -377,6 +445,8 @@ pub struct Response {
     pub impulse_response: TimeSignal,
     /// Where `impulse_response` starts in the recording, in samples. Includes the latency.
     pub start: usize,
+    /// The latency of the device in samples, if a loopback told it.
+    pub latency: Option<usize>,
     /// The frequency response, with the phase relative to the time zero chosen (see
     /// [`TimeZero`]), or for a live one to the delay found or given.
     pub frequency_response: FreqSignal,
@@ -412,6 +482,12 @@ impl Response {
         } else {
             peak_index(&self.impulse_response) as f64
         }
+    }
+
+    /// Where the impulse response starts, in samples since the sound left the sound card if a
+    /// loopback told when, else since the recording started.
+    pub fn start_time(&self) -> f64 {
+        self.start as f64 - self.latency.unwrap_or(0) as f64
     }
 
     /// Takes `delay` samples out of the phase instead.
@@ -498,7 +574,13 @@ pub fn run(request: &Request, cancel: &AtomicBool) -> Result<Outcome, String> {
     .map_err(|error| error.to_string())?;
 
     let config = SequenceConfig {
-        inputs: request.mics.iter().map(|(channel, _)| *channel).collect(),
+        // the loopback last
+        inputs: request
+            .mics
+            .iter()
+            .map(|(channel, _)| *channel)
+            .chain(request.loopback.map(|l| l.input))
+            .collect(),
         warmup: WARMUP,
         tail: request.tail,
     };
@@ -508,8 +590,16 @@ pub fn run(request: &Request, cancel: &AtomicBool) -> Result<Outcome, String> {
             let steps = request
                 .speakers
                 .iter()
-                .map(|(output, _)| Step::new(vec![*output], sweep.clone()))
-                .collect();
+                .map(|(output, _)| match request.loopback {
+                    // the loopback plays along
+                    Some(loopback) => {
+                        let both = join_time_signals(&[sweep.clone(), sweep.clone()])
+                            .map_err(|error| error.to_string())?;
+                        Ok(Step::new(vec![*output, loopback.output], both))
+                    }
+                    None => Ok(Step::new(vec![*output], sweep.clone())),
+                })
+                .collect::<Result<_, String>>()?;
             play_and_record_cancellable(steps, &config, device, cancel)
                 .map_err(|error| error.to_string())?
         }
@@ -523,6 +613,33 @@ pub fn run(request: &Request, cancel: &AtomicBool) -> Result<Outcome, String> {
         warnings: Vec::new(),
     };
     for ((_, speaker), recording) in request.speakers.iter().zip(&recordings) {
+        let latency = match request.loopback {
+            Some(loopback) => {
+                let looped = channel(recording, request.mics.len());
+                let peak = looped.channel(0).iter().fold(0.0f64, |m, s| m.max(s.abs()));
+                if 20.0 * peak.log10() >= CLIPPING_LEVEL_DB {
+                    outcome.warnings.push(format!(
+                        "{speaker}: the loopback clips, lower the gain of input {}",
+                        loopback.input + 1
+                    ));
+                }
+                let ir = deconvolve(&looped, &sweep, &deconvolution).map_err(|e| e.to_string())?;
+                let latency = loopback_latency(&ir, &request.range);
+                if latency.is_none() {
+                    outcome.warnings.push(format!(
+                        "{speaker}: no loopback signal on input {}, so the latency isn't known{}",
+                        loopback.input + 1,
+                        if request.time_zero == TimeZero::Loopback {
+                            " and the phase counts from the peak"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+                latency
+            }
+            None => None,
+        };
         for (index, (_, mic)) in request.mics.iter().enumerate() {
             if stopped() {
                 return Err(STOPPED.into());
@@ -563,6 +680,7 @@ pub fn run(request: &Request, cancel: &AtomicBool) -> Result<Outcome, String> {
                 coherence: None,
                 impulse_response,
                 start: starts[0],
+                latency,
                 peak_db: Some(20.0 * peak.log10()),
                 room,
             });
@@ -579,7 +697,36 @@ pub fn run(request: &Request, cancel: &AtomicBool) -> Result<Outcome, String> {
     if let Some(reference) = request.reference() {
         count_from_speaker(&mut outcome, reference);
     }
+    if request.time_zero == TimeZero::Loopback {
+        count_from_loopback(&mut outcome.responses, request.travel * sample_rate);
+    }
     Ok(outcome)
+}
+
+/// The latency in samples that the impulse response `ir` of a loopback within `range` (Hz)
+/// tells: where its peak is. `None` if it has no clear peak, like the noise of an input that
+/// nothing is wired to.
+fn loopback_latency(ir: &TimeSignal, range: &Range<f64>) -> Option<usize> {
+    let peak = peak_index(ir);
+    // as wide as the peak: a sweep over a narrow range has a wide one
+    let half_width = (1.0 / (range.end - range.start)).max(0.005) * ir.sample_rate();
+    let half_width = half_width as usize;
+    let energy = |samples: &mut dyn Iterator<Item = &f64>| samples.map(|s| s * s).sum::<f64>();
+    let samples = ir.channel(0);
+    let total = energy(&mut samples.iter());
+    let first = peak.saturating_sub(half_width);
+    let near = energy(&mut samples.iter().skip(first).take(peak - first + half_width));
+    (total > 0.0 && near >= 0.5 * total).then_some(peak)
+}
+
+/// Makes the phases count from `travel` samples after the sound left the sound card, where a
+/// loopback told when that was.
+fn count_from_loopback(responses: &mut [Response], travel: f64) {
+    for response in responses {
+        if response.latency.is_some() {
+            response.set_delay(travel - response.start_time());
+        }
+    }
 }
 
 /// Makes the phases at each mic count from the peak of the speaker `reference`, so the delays
@@ -663,6 +810,7 @@ pub fn import(ir: &TimeSignal, name: &str, ir_length: f64) -> Outcome {
             coherence: None,
             impulse_response,
             start,
+            latency: None,
             peak_db: None,
             room,
         });
@@ -708,7 +856,8 @@ fn simulate(
         .speakers
         .iter()
         .map(|&(speaker, _)| {
-            let mut recording = Array2::zeros((request.mics.len(), len));
+            let rows = request.mics.len() + usize::from(request.loopback.is_some());
+            let mut recording = Array2::zeros((rows, len));
             for (index, &(mic, _)) in request.mics.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(STOPPED.to_string());
@@ -722,6 +871,13 @@ fn simulate(
                 {
                     // and a little background noise
                     *dst = src + 1e-4 * noise.next();
+                }
+            }
+            if request.loopback.is_some() {
+                let latency = (SIMULATED_LATENCY_MS / 1000.0 * sample_rate) as usize;
+                let mut row = recording.row_mut(request.mics.len());
+                for (dst, src) in row.iter_mut().skip(latency).zip(sweep.channel(0)) {
+                    *dst = 0.9 * src + 1e-4 * noise.next();
                 }
             }
             TimeSignal::new(recording, sample_rate).map_err(|error| error.to_string())
@@ -902,6 +1058,117 @@ mod tests {
             let error = (with_delay / without / expected).arg().to_degrees();
             assert!(error.abs() < 0.1, "{hz} Hz: {error}°");
         }
+    }
+
+    #[test]
+    fn a_loopback_tells_the_latency_and_can_be_time_zero() {
+        let mut settings = two_by_two(TimeZero::Loopback);
+        // off, it can't be the time zero
+        assert_eq!(settings.time_zero(), TimeZero::Speaker(0));
+        settings.set_loopback(true);
+        settings.travel_ms = 4.0;
+        assert_eq!(settings.time_zero(), TimeZero::Loopback);
+        let outcome = run(&settings.request(), &AtomicBool::new(false)).unwrap();
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert_eq!(outcome.responses.len(), 4);
+        let latency = (SIMULATED_LATENCY_MS * 48.0) as usize;
+        for response in &outcome.responses {
+            assert_eq!(response.latency, Some(latency));
+            // 4 ms after the sound left the sound card
+            let zero = response.start_time() + response.delay;
+            assert!((zero - 4.0 * 48.0).abs() < 1e-9, "{zero}");
+        }
+        // 5 ms of travel to the first mic
+        let first = &outcome.responses[0];
+        let travel_ms = (first.start_time() + first.peak()) / 48.0;
+        assert!((travel_ms - 5.0).abs() < 0.2, "{travel_ms}");
+
+        // a later run with another latency has the same phase
+        let mut later = first.clone();
+        later.start += 1000;
+        later.latency = Some(latency + 1000);
+        count_from_loopback(std::slice::from_mut(&mut later), 4.0 * 48.0);
+        assert_eq!(later.delay, first.delay);
+
+        // the same levels as without the loopback
+        settings.loopback = None;
+        let without = run(&settings.request(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(without.responses[0].latency, None);
+        let level = |r: &Response| r.frequency_response.channel(0)[1000].norm();
+        assert!((level(first) / level(&without.responses[0]) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn only_a_clear_peak_is_a_loopback() {
+        let rate = 48_000.0;
+        let signal = |samples: Vec<f64>| {
+            TimeSignal::new(
+                Array2::from_shape_vec((1, samples.len()), samples).unwrap(),
+                rate,
+            )
+            .unwrap()
+        };
+        let full = 20.0..20_000.0;
+        let mut noise = Lcg(1);
+        let hiss: Vec<f64> = (0..96_000).map(|_| 1e-3 * noise.next()).collect();
+        assert_eq!(loopback_latency(&signal(hiss.clone()), &full), None);
+        assert_eq!(loopback_latency(&signal(vec![0.0; 96_000]), &full), None);
+        let mut looped = hiss;
+        looped[5000] += 1.0;
+        assert_eq!(loopback_latency(&signal(looped), &full), Some(5000));
+
+        // a sweep over the bass only has a wide peak
+        for range in [20.0..200.0, 20.0..80.0] {
+            let sweep = generate_sweep(
+                1 << 16,
+                range.clone(),
+                SweepConfig {
+                    sample_rate: rate,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut recorded = vec![0.0; 5000];
+            recorded.extend(sweep.channel(0).iter().map(|s| 0.9 * s));
+            recorded.resize(1 << 17, 0.0);
+            let config = DeconvolutionConfig::default().with_frequency_range(range.clone());
+            let ir = deconvolve(&signal(recorded), &sweep, &config).unwrap();
+            let found = loopback_latency(&ir, &range);
+            assert!(
+                found.is_some_and(|at| at.abs_diff(5000) <= 1),
+                "{range:?}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_loopback_needs_channels_of_its_own() {
+        let mut settings = two_by_two(TimeZero::OwnPeak);
+        settings.set_loopback(true);
+        assert_eq!(
+            settings.loopback,
+            Some(Loopback {
+                output: 3,
+                input: 3
+            })
+        );
+        assert_eq!(settings.problem(), None);
+        settings.outputs[3].enabled = true;
+        assert_eq!(
+            settings.problem().as_deref(),
+            Some("Output 4 is the loopback, it can't be a speaker too.")
+        );
+        // live measurements don't use it
+        settings.live = true;
+        assert_eq!(settings.problem(), None);
+        settings.live = false;
+        settings.outputs[3].enabled = false;
+        // a smaller device
+        settings.sync_channels(3, 3);
+        assert_eq!(
+            settings.problem().as_deref(),
+            Some("Input 3 is the loopback, it can't be a microphone too.")
+        );
     }
 
     #[test]

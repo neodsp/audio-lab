@@ -35,7 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   room acoustics) share their frequency axis, and magnitude and phase their smoothing; the
   view menu at the top right links or unlinks each. Measurements whose recording clips are
   marked in the side bar. The phases of a sweep run count from the peak of a speaker you choose,
-  so the phase between speakers can be compared; or each from its own peak.
+  so the phase between speakers can be compared; or each from its own peak. With an output wired
+  back to an input (loopback), sweeps take the device latency out, so travel times are absolute
+  and phases can be compared between runs.
 - `dsp::energy_decay_curve`: the Schroeder energy decay curve of an impulse response. It stops
   where the decay meets the noise floor, so the noise doesn't flatten the end of the curve.
   By default the stopping point is found with Lundeby's iterative method, which also subtracts
