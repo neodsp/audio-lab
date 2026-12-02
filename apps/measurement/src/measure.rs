@@ -32,6 +32,15 @@ pub struct Channel {
     pub name: String,
 }
 
+/// What the phase of a sweep measurement counts from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TimeZero {
+    /// Each response's own peak: the delays between the speakers are lost.
+    OwnPeak,
+    /// At each mic, the peak of the speaker on this output, for all speakers.
+    Speaker(u16),
+}
+
 /// Everything the setup panel lets you choose.
 pub struct Settings {
     /// Measure live with noise instead of with sweeps.
@@ -58,6 +67,8 @@ pub struct Settings {
     pub tail_ms: f64,
     /// How much of each impulse response is kept, after its start.
     pub ir_length_ms: f64,
+    /// What the phase counts from, with sweeps.
+    pub time_zero: TimeZero,
     /// Noise periods averaged per live update.
     pub periods: usize,
 }
@@ -79,6 +90,7 @@ impl Default for Settings {
             freq_high: 20_000.0,
             tail_ms: 1500.0,
             ir_length_ms: 500.0,
+            time_zero: TimeZero::Speaker(0),
             periods: 4,
         }
     }
@@ -136,6 +148,21 @@ impl Settings {
         })
     }
 
+    /// The time zero chosen. A speaker that doesn't take part is replaced by the first that
+    /// does.
+    pub fn time_zero(&self) -> TimeZero {
+        let TimeZero::Speaker(chosen) = self.time_zero else {
+            return self.time_zero;
+        };
+        let speakers = enabled(&self.outputs);
+        if speakers.iter().any(|(output, _)| *output == chosen) {
+            return self.time_zero;
+        }
+        speakers
+            .first()
+            .map_or(TimeZero::OwnPeak, |(output, _)| TimeZero::Speaker(*output))
+    }
+
     /// What to measure with sweeps, for the background thread.
     pub fn request(&self) -> Request {
         Request {
@@ -148,6 +175,7 @@ impl Settings {
             range: self.freq_low..self.freq_high,
             tail: Duration::from_secs_f64(self.tail_ms / 1000.0),
             ir_length: self.ir_length_ms / 1000.0,
+            time_zero: self.time_zero(),
         }
     }
 
@@ -245,6 +273,7 @@ pub struct Request {
     tail: Duration,
     /// Seconds.
     ir_length: f64,
+    time_zero: TimeZero,
 }
 
 impl Request {
@@ -276,8 +305,27 @@ impl Request {
                 self.tail.as_secs_f64() * 1000.0,
                 self.ir_length * 1000.0
             ),
+            self.describe_time_zero(),
             describe_device(self.device.as_ref(), self.sample_rate),
         ]
+    }
+
+    /// The name of the speaker the phase counts from, if it does.
+    fn reference(&self) -> Option<&str> {
+        let TimeZero::Speaker(reference) = self.time_zero else {
+            return None;
+        };
+        self.speakers
+            .iter()
+            .find(|(output, _)| *output == reference)
+            .map(|(_, name)| name.as_str())
+    }
+
+    fn describe_time_zero(&self) -> String {
+        match self.reference() {
+            Some(speaker) => format!("Phase from the peak of {speaker}"),
+            None => "Phase from each response's own peak".into(),
+        }
     }
 }
 
@@ -329,11 +377,12 @@ pub struct Response {
     pub impulse_response: TimeSignal,
     /// Where `impulse_response` starts in the recording, in samples. Includes the latency.
     pub start: usize,
-    /// The frequency response, with the phase relative to the impulse response's peak, or
-    /// for a live one to the delay found or given.
+    /// The frequency response, with the phase relative to the time zero chosen (see
+    /// [`TimeZero`]), or for a live one to the delay found or given.
     pub frequency_response: FreqSignal,
     /// The delay taken out of the phase of `frequency_response`, in samples from the start of
     /// `impulse_response`: with it, the frequency response follows from the impulse response.
+    /// Negative if the time zero lies before it.
     pub delay: f64,
     /// How far each frequency can be trusted, from 0 to 1 (in the real part), for a live
     /// measurement: where it is low, room noise or distortion dominate. `None` for a sweep.
@@ -353,6 +402,22 @@ impl Response {
     /// an average or an imported impulse response.
     pub fn clips(&self) -> bool {
         self.peak_db.is_some_and(|peak| peak >= CLIPPING_LEVEL_DB)
+    }
+
+    /// Where the peak is, in samples from the start of `impulse_response`. For a live
+    /// measurement the delay found or given; for one without a phase its start.
+    pub fn peak(&self) -> f64 {
+        if self.coherence.is_some() || !self.origin.has_phase() {
+            self.delay
+        } else {
+            peak_index(&self.impulse_response) as f64
+        }
+    }
+
+    /// Takes `delay` samples out of the phase instead.
+    fn set_delay(&mut self, delay: f64) {
+        self.delay = delay;
+        self.frequency_response = response_without_delay(&self.impulse_response, delay);
     }
 }
 
@@ -511,7 +576,35 @@ pub fn run(request: &Request, cancel: &AtomicBool) -> Result<Outcome, String> {
         }
         return Err(message);
     }
+    if let Some(reference) = request.reference() {
+        count_from_speaker(&mut outcome, reference);
+    }
     Ok(outcome)
+}
+
+/// Makes the phases at each mic count from the peak of the speaker `reference`, so the delays
+/// between the speakers show in them. All sweeps of a run share one stream, so their starts
+/// are comparable. Warns where the speaker has no response.
+fn count_from_speaker(outcome: &mut Outcome, reference: &str) {
+    let zeros: Vec<(String, f64)> = outcome
+        .responses
+        .iter()
+        .filter(|r| r.speaker == reference)
+        .map(|r| (r.mic.clone(), r.start as f64 + r.peak()))
+        .collect();
+    let mut without: Vec<String> = Vec::new();
+    for response in &mut outcome.responses {
+        match zeros.iter().find(|(mic, _)| *mic == response.mic) {
+            Some((_, zero)) => response.set_delay(zero - response.start as f64),
+            None if !without.contains(&response.mic) => without.push(response.mic.clone()),
+            None => {}
+        }
+    }
+    for mic in without {
+        outcome.warnings.push(format!(
+            "{mic}: no response of {reference}, so each phase counts from its own peak"
+        ));
+    }
 }
 
 /// The frequency response of `ir`, with a delay of `delay` samples taken out of the phase,
@@ -753,6 +846,83 @@ mod tests {
             let t30 = room.broadband.as_ref().and_then(|p| p.t30).unwrap().seconds;
             assert!((0.3..0.4).contains(&t30), "{t30}");
         }
+    }
+
+    /// Two speakers and two mics of the simulated device, as `time_zero` tells.
+    fn two_by_two(time_zero: TimeZero) -> Settings {
+        let mut settings = Settings {
+            simulated: true,
+            time_zero,
+            ..Default::default()
+        };
+        settings.sync_channels(SIMULATED_CHANNELS, SIMULATED_CHANNELS);
+        settings.outputs[1].enabled = true;
+        settings.inputs[2].enabled = true;
+        settings
+    }
+
+    #[test]
+    fn phases_count_from_the_reference_speaker() {
+        let cancel = AtomicBool::new(false);
+        let own = run(&two_by_two(TimeZero::OwnPeak).request(), &cancel).unwrap();
+        let shared = run(&two_by_two(TimeZero::Speaker(1)).request(), &cancel).unwrap();
+        for response in &own.responses {
+            assert_eq!(response.delay, response.peak());
+        }
+        let zero = |r: &Response| r.start as f64 + r.delay;
+        // each mic has one time zero, the peak of speaker 2
+        for mic in ["Mic 1", "Mic 3"] {
+            let at: Vec<&Response> = shared.responses.iter().filter(|r| r.mic == mic).collect();
+            assert_eq!(at.len(), 2);
+            assert_eq!(zero(at[0]), zero(at[1]));
+            assert_eq!(at[1].speaker, "Speaker 2");
+            assert_eq!(at[1].delay, at[1].peak());
+            // speaker 1 is 2.5 ms closer: its phase leads by that
+            let lead_ms = (at[0].delay - at[0].peak()) / 48.0;
+            assert!((lead_ms - 2.5).abs() < 0.1, "{lead_ms}");
+        }
+        assert_ne!(zero(&shared.responses[0]), zero(&shared.responses[1]));
+
+        // the phase between the speakers is that of the time between them
+        let ratio = |outcome: &Outcome, hz: f64| {
+            let h = |r: &Response| {
+                let bins = r.frequency_response.freq_bins();
+                let index = bins.iter().position(|&f| f >= hz).unwrap();
+                (bins[index], r.frequency_response.channel(0)[index])
+            };
+            let (f, first) = h(&outcome.responses[0]);
+            (f, h(&outcome.responses[2]).1 / first)
+        };
+        let late = (shared.responses[2].peak() + shared.responses[2].start as f64)
+            - (shared.responses[0].peak() + shared.responses[0].start as f64);
+        for hz in [80.0, 1000.0] {
+            let (f, with_delay) = ratio(&shared, hz);
+            let (_, without) = ratio(&own, hz);
+            let expected = Complex64::from_polar(1.0, -TAU * f * late / 48_000.0);
+            let error = (with_delay / without / expected).arg().to_degrees();
+            assert!(error.abs() < 0.1, "{hz} Hz: {error}°");
+        }
+    }
+
+    #[test]
+    fn a_missing_reference_is_replaced() {
+        // a speaker that doesn't take part
+        let settings = two_by_two(TimeZero::Speaker(3));
+        assert_eq!(settings.time_zero(), TimeZero::Speaker(0));
+
+        // one without a response
+        let request = two_by_two(TimeZero::OwnPeak).request();
+        let mut outcome = run(&request, &AtomicBool::new(false)).unwrap();
+        outcome
+            .responses
+            .retain(|r| (r.speaker.as_str(), r.mic.as_str()) != ("Speaker 1", "Mic 3"));
+        count_from_speaker(&mut outcome, "Speaker 1");
+        assert_eq!(
+            outcome.warnings,
+            ["Mic 3: no response of Speaker 1, so each phase counts from its own peak"]
+        );
+        let alone = &outcome.responses[2];
+        assert_eq!((alone.mic.as_str(), alone.delay), ("Mic 3", alone.peak()));
     }
 
     #[test]

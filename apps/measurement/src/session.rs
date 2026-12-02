@@ -398,7 +398,7 @@ pub fn export_impulse_response(response: &Response, path: &Path) -> Result<(), S
 
 /// Writes the frequency response of `response` within `range` (Hz) as an FRD text file:
 /// frequency in Hz, magnitude in dB and phase in degrees per line, unsmoothed. The phase is
-/// relative to the impulse response's peak, like the app shows it. A response without a phase
+/// relative to the measurement's time zero, like the app shows it. A response without a phase
 /// gets no phase column: crossover tools would take one as measured.
 pub fn export_frequency_response(
     response: &Response,

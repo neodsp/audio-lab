@@ -18,7 +18,7 @@ use gpui_kit::*;
 
 use crate::devices::{self, DeviceList};
 use crate::live::{LiveRequest, period_len};
-use crate::measure::{self, Channel, Request, Settings, is_marked, same_name};
+use crate::measure::{self, Channel, Request, Settings, TimeZero, is_marked, same_name};
 use crate::theme::palette;
 
 /// Width of the labels in front of the controls.
@@ -86,6 +86,8 @@ pub struct Setup {
     freq_high: Entity<InputState>,
     tail: Entity<InputState>,
     ir_length: Entity<InputState>,
+    /// What the phase of the sweeps counts from.
+    time_zero: ChoiceState<TimeZero>,
     _subscriptions: Vec<Subscription>,
     _scan: Option<Task<()>>,
 }
@@ -234,6 +236,17 @@ impl Setup {
             cx,
         );
 
+        let time_zero = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
+        subscriptions.push(
+            cx.subscribe(&time_zero, |this, _, event: &SelectEvent<_>, cx| {
+                let SelectEvent::Confirm(Some(time_zero)) = event else {
+                    return;
+                };
+                this.settings.time_zero = *time_zero;
+                cx.notify();
+            }),
+        );
+
         let mut setup = Self {
             suggested_name: settings.name.clone(),
             taken: Vec::new(),
@@ -255,6 +268,7 @@ impl Setup {
             freq_high,
             tail,
             ir_length,
+            time_zero,
             _subscriptions: subscriptions,
             _scan: None,
         };
@@ -430,6 +444,16 @@ impl Setup {
         });
     }
 
+    /// Offers the speakers that take part as time zero.
+    fn update_time_zero(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = self.settings.time_zero();
+        let choices = time_zero_choices(&self.settings.outputs);
+        self.time_zero.update(cx, |select, cx| {
+            select.set_items(choices, window, cx);
+            select.set_selected_value(&chosen, window, cx);
+        });
+    }
+
     /// Matches the speakers and microphones to the chosen devices.
     fn sync_channels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (num_outputs, num_inputs) = if self.settings.simulated {
@@ -444,6 +468,7 @@ impl Setup {
         self.settings.sync_channels(num_outputs, num_inputs);
         sync_rows(&mut self.outputs, &self.settings.outputs, true, window, cx);
         sync_rows(&mut self.inputs, &self.settings.inputs, false, window, cx);
+        self.update_time_zero(window, cx);
         cx.notify();
     }
 
@@ -607,7 +632,7 @@ impl Setup {
                                         .label(format!("{}", index + 1))
                                         .checked(channel.enabled)
                                         .on_change(cx.listener(
-                                            move |this, checked: &bool, _, cx| {
+                                            move |this, checked: &bool, window, cx| {
                                                 let channels = if outputs {
                                                     &mut this.settings.outputs
                                                 } else {
@@ -617,6 +642,7 @@ impl Setup {
                                                     channel.enabled = *checked;
                                                 }
                                                 this.edited[usize::from(!outputs)] = Some(index);
+                                                this.update_time_zero(window, cx);
                                                 cx.notify();
                                             },
                                         )),
@@ -645,6 +671,8 @@ impl Setup {
     }
 
     fn render_sweep(&self, cx: &App) -> impl IntoElement {
+        // a single speaker's own peak is the only time zero there is
+        let several = self.settings.outputs.iter().filter(|c| c.enabled).count() > 1;
         v_flex()
             .gap_2()
             .child(row(
@@ -662,6 +690,14 @@ impl Setup {
                 cx,
                 "The tail is recorded after each sweep: longer than the latency plus the reverb.",
             ))
+            .when(several, |this| {
+                this.child(row(cx, "Time zero", Select::new(&self.time_zero).small()))
+                    .child(hint(
+                        cx,
+                        "The phase counts from here. Choose a speaker to compare the phase between \
+                     speakers, e.g. a main speaker and a sub.",
+                    ))
+            })
     }
 }
 
@@ -798,22 +834,27 @@ fn sync_rows(
     rows.truncate(channels.len());
     for (index, channel) in channels.iter().enumerate().skip(rows.len()) {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(channel.name.clone()));
-        let subscription = cx.subscribe(&name, move |this, input, event: &InputEvent, cx| {
-            if !matches!(event, InputEvent::Change) {
-                return;
-            }
-            let channels = if outputs {
-                &mut this.settings.outputs
-            } else {
-                &mut this.settings.inputs
-            };
-            if let Some(channel) = channels.get_mut(index) {
-                channel.name = input.read(cx).value().to_string();
-            }
-            this.edited[usize::from(!outputs)] = Some(index);
-            // names that clash are marked
-            cx.notify();
-        });
+        let subscription = cx.subscribe_in(
+            &name,
+            window,
+            move |this, input, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let channels = if outputs {
+                    &mut this.settings.outputs
+                } else {
+                    &mut this.settings.inputs
+                };
+                if let Some(channel) = channels.get_mut(index) {
+                    channel.name = input.read(cx).value().to_string();
+                }
+                this.edited[usize::from(!outputs)] = Some(index);
+                this.update_time_zero(window, cx);
+                // names that clash are marked
+                cx.notify();
+            },
+        );
         rows.push(ChannelRow {
             name,
             _subscription: subscription,
@@ -836,6 +877,24 @@ fn averaging_choices(sample_rate: u32) -> Vec<Choice<usize>> {
             value: periods,
         })
         .collect()
+}
+
+/// What the phase can count from: the peak of one of the speakers that take part, or each
+/// response's own.
+fn time_zero_choices(outputs: &[Channel]) -> Vec<Choice<TimeZero>> {
+    let speakers = outputs
+        .iter()
+        .enumerate()
+        .filter(|(_, channel)| channel.enabled)
+        .map(|(index, channel)| Choice {
+            title: format!("Peak of {}", channel.name.trim()).into(),
+            value: TimeZero::Speaker(index as u16),
+        });
+    let own = Choice {
+        title: "Each response's own peak".into(),
+        value: TimeZero::OwnPeak,
+    };
+    speakers.chain([own]).collect()
 }
 
 /// The sweep lengths to choose from at `sample_rate`, as powers of two.
@@ -972,6 +1031,25 @@ mod tests {
             "Measurement 2"
         );
         assert_eq!(next_name("Kitchen 7", ["Measurement 3"]), "Kitchen 1");
+    }
+
+    #[test]
+    fn the_speakers_taking_part_can_be_time_zero() {
+        let mut settings = Settings::default();
+        settings.sync_channels(3, 1);
+        settings.outputs[2].enabled = true;
+        settings.outputs[2].name = "Sub".into();
+        let choices = time_zero_choices(&settings.outputs);
+        let titles: Vec<&str> = choices.iter().map(|c| c.title.as_ref()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Peak of Speaker 1",
+                "Peak of Sub",
+                "Each response's own peak"
+            ]
+        );
+        assert_eq!(choices[1].value, TimeZero::Speaker(2));
     }
 
     #[test]

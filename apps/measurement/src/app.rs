@@ -136,13 +136,16 @@ impl Tab {
             }
             Tab::Phase => {
                 "How far each frequency is shifted in its cycle, from -180° to +180°, once the \
-                 time the sound took to reach the microphone is taken out (up to the impulse \
-                 response's peak). A flat line at 0° means all frequencies arrive together. The \
-                 jumps at ±180° are only where the curve wraps round, not a change in the sound."
+                 time the sound took to reach the microphone is taken out. For sweeps, that is \
+                 up to the time zero chosen in the setup: the peak of one speaker for all of \
+                 them, or each response's own peak. A flat line at 0° means all frequencies \
+                 arrive together, at the time zero. The jumps at ±180° are only where the curve wraps round, not a change in the sound."
             }
             Tab::GroupDelay => {
-                "How much later each frequency arrives than the impulse response's peak, in ms: \
-                 the slope of the phase. A flat line at 0 means all frequencies arrive together. \
+                "How much later each frequency arrives than the time zero, in ms: the slope of \
+                 the phase. For sweeps, the time zero is the peak of the speaker chosen in the \
+                 setup, or each response's own peak. A flat line means all frequencies arrive \
+                 together. \
                  The bass usually comes later, from the speaker, a subwoofer or the room. Spikes \
                  at deep dips aren't real delays: there the sound cancels and the phase jumps."
             }
@@ -167,16 +170,19 @@ impl Tab {
             }
             Tab::Phase => {
                 "Use it to match speakers and subwoofers at the crossover: where both play, \
-                 their phase should be close, else they partly cancel. A speaker wired the wrong \
-                 way round is 180° off. Read it with the magnitude: where the level is low, the \
+                 their phase should be close, else they partly cancel. That only works with \
+                 curves that share a time zero: sweeps of one run at one mic, counted from the \
+                 same speaker, or live curves with the same delay. From its own peak each, the \
+                 delay between the speakers is missing. A speaker wired the wrong way round is \
+                 180° off. Read it with the magnitude: where the level is low, the \
                  phase is mostly noise. Power and dB averages have no phase and aren't shown."
             }
             Tab::GroupDelay => {
                 "Use it to see whether the bass is late or keeps ringing, e.g. from a bass \
                  reflex port, a subwoofer or room modes. Small delays are hard to hear; tens of \
                  ms in the bass can sound slow or boomy. Smooth with 1/6 octave or more, else \
-                 the room makes it very noisy. Each curve is relative to its own peak: compare \
-                 arrival times in the impulse response."
+                 the room makes it very noisy. Compare the arrival times of speakers only where \
+                 they share a time zero, or in the impulse response."
             }
             Tab::Impulse => {
                 "Use it to see when the sound arrives and to compare the delays between \
