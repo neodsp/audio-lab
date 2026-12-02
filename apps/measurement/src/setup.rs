@@ -29,7 +29,7 @@ use crate::theme::palette;
 /// How often the meters of a check update.
 const METER_UPDATE: Duration = Duration::from_millis(50);
 /// Width of the labels in front of the controls.
-const LABEL_WIDTH: f32 = 84.0;
+const LABEL_WIDTH: f32 = 104.0;
 
 /// An entry of a drop-down: what it shows and what it stands for.
 #[derive(Clone)]
@@ -1022,11 +1022,17 @@ impl Setup {
             .child(row(cx, "Level", self.render_level(cx)))
             .child(row(cx, "From", number(cx, &self.freq_low, "Hz")))
             .child(row(cx, "To", number(cx, &self.freq_high, "Hz")))
-            .child(row(cx, "Tail", number(cx, &self.tail, "ms")))
-            .child(row(cx, "IR window", number(cx, &self.ir_length, "ms")))
-            .child(hint(
+            .child(row_with_info(
                 cx,
-                "The tail is recorded after each sweep: longer than the latency plus the reverb.",
+                "Tail",
+                tail_info(cx),
+                number(cx, &self.tail, "ms"),
+            ))
+            .child(row_with_info(
+                cx,
+                "IR window",
+                ir_window_info(cx),
+                number(cx, &self.ir_length, "ms"),
             ))
     }
 
@@ -1061,18 +1067,20 @@ impl Setup {
                 )
                 .into_any_element()
             } else {
-                row(
+                row_with_info(
                     cx,
                     "Time zero",
-                    with_info(Select::new(&self.time_zero).small(), time_zero_info(cx)),
+                    time_zero_info(cx),
+                    Select::new(&self.time_zero).small(),
                 )
                 .into_any_element()
             })
             .when(from_loopback, |this| {
-                this.child(row(
+                this.child(row_with_info(
                     cx,
                     "Travel time",
-                    with_info(number(cx, &self.travel, "ms"), travel_info(cx)),
+                    travel_info(cx),
+                    number(cx, &self.travel, "ms"),
                 ))
             })
     }
@@ -1311,7 +1319,7 @@ fn section(cx: &App, title: &'static str) -> impl IntoElement + use<> {
         .child(title)
 }
 
-/// A control with its info button at the right end.
+/// A heading or check box with its info button at the right end.
 fn with_info(control: impl IntoElement, info: impl IntoElement) -> impl IntoElement {
     h_flex()
         .gap_1()
@@ -1423,6 +1431,51 @@ fn loopback_info(cx: &App) -> impl IntoElement {
     )
 }
 
+fn tail_info(cx: &App) -> impl IntoElement {
+    info_card(
+        "tail-info",
+        "Tail",
+        [
+            (
+                "What it does",
+                "Keeps recording after each sweep, so the reverb isn't cut off. The device \
+                 latency has to fit in too.",
+            ),
+            (
+                "What to enter",
+                "The latency plus the reverb time, or more. 1500 ms suits most rooms; take more \
+                 for large or very reverberant ones. Longer only takes more time.",
+            ),
+        ],
+        cx,
+    )
+}
+
+fn ir_window_info(cx: &App) -> impl IntoElement {
+    info_card(
+        "ir-window-info",
+        "IR window",
+        [
+            (
+                "What it does",
+                "Sets how much of the impulse response counts for the magnitude, phase and group \
+                 delay. The room acoustics use the whole decay anyway.",
+            ),
+            (
+                "Longer",
+                "To see the room and the bass in detail: 500 ms resolves about 2 Hz. A good \
+                 default.",
+            ),
+            (
+                "Shorter",
+                "To see the speaker with less of the room. The bass gets coarse: 20 ms resolves \
+                 about 50 Hz only.",
+            ),
+        ],
+        cx,
+    )
+}
+
 fn time_zero_info(cx: &App) -> impl IntoElement {
     info_card(
         "time-zero-info",
@@ -1497,8 +1550,23 @@ fn travel_info(cx: &App) -> impl IntoElement {
     )
 }
 
+/// A label with an info button, and its control.
+fn row_with_info(
+    cx: &App,
+    label: &'static str,
+    info: impl IntoElement,
+    control: impl IntoElement,
+) -> impl IntoElement {
+    labeled(cx, h_flex().gap_0p5().child(label).child(info), control)
+}
+
 /// A label and its control.
 fn row(cx: &App, label: &'static str, control: impl IntoElement) -> impl IntoElement {
+    labeled(cx, label, control)
+}
+
+/// A label, as wide as all others so the controls line up, and its control.
+fn labeled(cx: &App, label: impl IntoElement, control: impl IntoElement) -> impl IntoElement {
     h_flex()
         .gap_2()
         .child(
