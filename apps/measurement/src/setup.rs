@@ -733,7 +733,7 @@ impl Setup {
     fn render_meter(&self, input: u16, cx: &App) -> Option<Div> {
         let check = self.check.as_ref()?;
         let meter = check.meters.iter().find(|m| m.input == input)?;
-        Some(level_meter(meter, cx))
+        Some(level_meter(meter, self.settings.live, cx))
     }
 
     /// The button that starts and stops the check, and what the levels mean.
@@ -759,7 +759,7 @@ impl Setup {
                         }
                     })),
             )
-            .child(levels_info(cx))
+            .child(levels_info(self.settings.live, cx))
     }
 
     /// Sweep or live.
@@ -1321,7 +1321,26 @@ fn with_info(control: impl IntoElement, info: impl IntoElement) -> impl IntoElem
 
 // The cards below: short, what matters most in the first sentence, and every option there is.
 
-fn levels_info(cx: &App) -> impl IntoElement {
+fn levels_info(live: bool, cx: &App) -> impl IntoElement {
+    let (aim, colors, turn) = if live {
+        (
+            "A peak between -30 and -6 dBFS at each mic while a speaker plays. Press play at a \
+             speaker: it plays the noise of the measurement, at the same level.",
+            "Green: -30 to -6, as it should be. Gray: quieter; check the coherence of the live \
+             curves. Yellow: above -6, little headroom. Red: clipping.",
+            "The input gain first, then the level, in small steps. Noise is quieter than a sweep \
+             of the same level, but it plays all the time.",
+        )
+    } else {
+        (
+            "A peak between -20 and -6 dBFS at each mic while a speaker plays. Press play at a \
+             speaker: it plays a short sweep like the measurement, at the same level.",
+            "Green: -20 to -6, as it should be. Gray: quieter; a sweep in a quiet room still \
+             works down to about -40. Yellow: above -6, little headroom. Red: clipping.",
+            "The input gain first. Raise the level or the amplifier only if the mic stays too \
+             quiet. A long sweep can get a bit louder than the test.",
+        )
+    };
     info_card(
         "levels-info",
         "Check levels",
@@ -1330,29 +1349,18 @@ fn levels_info(cx: &App) -> impl IntoElement {
                 "Find your mic",
                 "Tap it: the meter that moves is its input. Every input is metered, ticked or not.",
             ),
-            (
-                "What to aim for",
-                "A peak between -20 and -6 dBFS at each mic while a speaker plays. Press play at \
-                 a speaker: it sounds like the measurement, at the same level.",
-            ),
-            (
-                "Colors",
-                "Green: -20 to -6, as it should be. Gray: quieter; a sweep in a quiet room still \
-                 works down to about -40. Yellow: above -6, little headroom. Red: clipping.",
-            ),
-            (
-                "What to turn",
-                "The input gain first. Raise the level or the amplifier only if the mic stays too \
-                 quiet. A long sweep can get a bit louder than the test.",
-            ),
+            ("What to aim for", aim),
+            ("Colors", colors),
+            ("What to turn", turn),
         ],
         cx,
     )
 }
 
 /// A bar for the level now and the peak held, colored by how good the peak is.
-fn level_meter(meter: &Meter, cx: &App) -> Div {
-    let color = match Rating::of(meter.held_db) {
+fn level_meter(meter: &Meter, live: bool, cx: &App) -> Div {
+    let rating = Rating::of(meter.held_db, live);
+    let color = match rating {
         Rating::Low => palette::text_placeholder(cx),
         Rating::Good => palette::success(cx),
         Rating::Hot => palette::warning(cx),
@@ -1378,7 +1386,7 @@ fn level_meter(meter: &Meter, cx: &App) -> Div {
                 .text_xs()
                 .text_right()
                 .text_color(color)
-                .child(match Rating::of(meter.held_db) {
+                .child(match rating {
                     Rating::Clipping => "clip".to_string(),
                     _ if meter.held_db < -99.0 => "-∞".to_string(),
                     _ => format!("{:.0}", meter.held_db),

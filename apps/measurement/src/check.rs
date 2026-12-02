@@ -31,8 +31,11 @@ const FADE: Duration = Duration::from_millis(20);
 const CABLE_TAIL_SECONDS: f64 = 0.6;
 /// How long a meter holds its peak.
 const HOLD: Duration = Duration::from_secs(3);
-/// Below this peak level, a mic is quieter than it could be, or not the right one.
-const LOW_DB: f64 = -20.0;
+/// Below this peak level of a sweep, a mic is quieter than it could be, or not the right one.
+const LOW_SWEEP_DB: f64 = -20.0;
+/// The same for noise: at the same peak level it has about 9 dB less power, and averaging and
+/// the coherence make up for a lower level.
+const LOW_NOISE_DB: f64 = -30.0;
 /// Above this peak level, there is little headroom.
 const HOT_DB: f64 = -6.0;
 /// What a meter shows for silence.
@@ -116,12 +119,14 @@ pub enum Rating {
 }
 
 impl Rating {
-    pub fn of(peak_db: f64) -> Self {
+    /// Of the peak level of a mic, for a measurement with sweeps, or a `live` one with noise.
+    pub fn of(peak_db: f64, live: bool) -> Self {
+        let low_db = if live { LOW_NOISE_DB } else { LOW_SWEEP_DB };
         if peak_db >= CLIPPING_LEVEL_DB {
             Rating::Clipping
         } else if peak_db > HOT_DB {
             Rating::Hot
-        } else if peak_db >= LOW_DB {
+        } else if peak_db >= low_db {
             Rating::Good
         } else {
             Rating::Low
@@ -714,7 +719,17 @@ mod tests {
             (CLIPPING_LEVEL_DB, Rating::Clipping),
             (0.0, Rating::Clipping),
         ] {
-            assert_eq!(Rating::of(db), rating, "{db}");
+            assert_eq!(Rating::of(db, false), rating, "{db}");
+        }
+        // noise may be quieter, but not louder
+        for (db, rating) in [
+            (-30.1, Rating::Low),
+            (-30.0, Rating::Good),
+            (-20.1, Rating::Good),
+            (-5.9, Rating::Hot),
+            (CLIPPING_LEVEL_DB, Rating::Clipping),
+        ] {
+            assert_eq!(Rating::of(db, true), rating, "{db} live");
         }
     }
 
@@ -833,7 +848,7 @@ mod tests {
             check
                 .meters
                 .iter()
-                .all(|m| Rating::of(m.held_db) == Rating::Low)
+                .all(|m| Rating::of(m.held_db, false) == Rating::Low)
         );
         assert_eq!(check.playing(), None);
 
@@ -851,7 +866,9 @@ mod tests {
         heard(&mut check);
         let levels: Vec<f64> = check.meters.iter().map(|m| m.held_db).collect();
         assert!(
-            levels.iter().all(|&db| Rating::of(db) == Rating::Good),
+            levels
+                .iter()
+                .all(|&db| Rating::of(db, false) == Rating::Good),
             "{levels:?}"
         );
         // the cable: 0.9 of -12 dBFS
