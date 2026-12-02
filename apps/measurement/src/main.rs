@@ -6,7 +6,7 @@
 //!
 //! "New measurement" (Ctrl+N) opens the setup in the side bar: choose the devices, the speakers
 //! (outputs) and microphones (inputs), the sweep, and start. Before, a play button per speaker
-//! tells which is which, and "Check levels" meters the microphones. Each speaker plays a sweep, one
+//! tells which is which, and "Check levels" meters the inputs. Each speaker plays a sweep, one
 //! after another, while all mics record. Escape goes back to the list, from the setup and from
 //! the averaging.
 //!

@@ -625,7 +625,7 @@ impl Setup {
 
     fn check_tick(&mut self, cx: &mut Context<Self>) {
         let Some(check) = &mut self.check else { return };
-        // another device, sample rate or microphone
+        // another device, loopback or sample rate
         if check.request != self.settings.check_request() {
             // the old stream goes first
             self.check = None;
@@ -972,7 +972,8 @@ impl Setup {
                                         ),
                                 )
                             })
-                            .when(!outputs && channel.enabled, |this| {
+                            // also of those not chosen, to find the one a mic is connected to
+                            .when(!outputs, |this| {
                                 this.children(self.render_meter(index as u16, cx))
                             })
                     }),
@@ -1325,6 +1326,10 @@ fn levels_info(cx: &App) -> impl IntoElement {
         "levels-info",
         "Check levels",
         [
+            (
+                "Find your mic",
+                "Tap it: the meter that moves is its input. Every input is metered, ticked or not.",
+            ),
             (
                 "What to aim for",
                 "A peak between -20 and -6 dBFS at each mic while a speaker plays. Press play at \

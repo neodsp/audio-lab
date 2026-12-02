@@ -274,20 +274,14 @@ impl Settings {
         }
     }
 
-    /// What a check before the measurement needs: the microphones and the loopback.
+    /// What a check before the measurement needs: all inputs, also those not chosen, to find
+    /// the one a microphone is connected to.
     pub fn check_request(&self) -> CheckRequest {
-        let mut inputs: Vec<u16> = enabled(&self.inputs).into_iter().map(|(i, _)| i).collect();
-        if let Some(loopback) = self.loopback.filter(|l| !inputs.contains(&l.input)) {
-            inputs.push(loopback.input);
-        }
-        // a stream needs an input, also only to find the speakers
-        if inputs.is_empty() {
-            inputs.push(0);
-        }
         CheckRequest {
             device: self.device(),
             num_outputs: self.outputs.len() as u16,
-            inputs,
+            // a stream needs an input, also only to find the speakers
+            inputs: (0..self.inputs.len().max(1) as u16).collect(),
             loopback: self.loopback,
             sample_rate: f64::from(self.sample_rate),
         }
@@ -1268,19 +1262,15 @@ mod tests {
     }
 
     #[test]
-    fn a_check_meters_the_microphones_and_the_loopback() {
+    fn a_check_meters_every_input() {
         let mut settings = two_by_two(TimeZero::OwnPeak);
-        assert_eq!(settings.check_request().inputs, [0, 2]);
-        settings.set_loopback(true);
-        assert_eq!(settings.check_request().inputs, [0, 2, 3]);
-        assert_eq!(settings.check_request().num_outputs, 4);
-        // the loopback on a microphone is a mistake, but no reason to record it twice
-        settings.inputs[3].enabled = true;
-        assert_eq!(settings.check_request().inputs, [0, 2, 3]);
-        settings.set_loopback(false);
-        for input in &mut settings.inputs {
-            input.enabled = false;
-        }
+        let request = settings.check_request();
+        assert_eq!(request.inputs, [0, 1, 2, 3]);
+        assert_eq!(request.num_outputs, 4);
+        // choosing another microphone doesn't start it over
+        settings.inputs[1].enabled = true;
+        assert_eq!(settings.check_request(), request);
+        settings.inputs.clear();
         assert_eq!(settings.check_request().inputs, [0]);
         assert_eq!(settings.test_sound(), TestSound::Sweep(20.0..20_000.0));
         settings.live = true;

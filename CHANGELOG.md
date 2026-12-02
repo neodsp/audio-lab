@@ -40,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   travel times are absolute and phases can be compared between runs. Info buttons in the setup
   tell when to choose which of these.
   Before a measurement, a play button per speaker tells which is which, meters show the level of
-  each microphone, and a test tells whether the loopback's cable works.
+  every input, and a test tells whether the loopback's cable works.
 - `dsp::energy_decay_curve`: the Schroeder energy decay curve of an impulse response. It stops
   where the decay meets the noise floor, so the noise doesn't flatten the end of the curve.
   By default the stopping point is found with Lundeby's iterative method, which also subtracts
