@@ -91,6 +91,9 @@ pub mod palette {
     pub fn drop_line(cx: &App) -> Hsla {
         cx.theme().drag_border
     }
+    pub fn success(cx: &App) -> Hsla {
+        cx.theme().success
+    }
     pub fn warning(cx: &App) -> Hsla {
         cx.theme().warning
     }
