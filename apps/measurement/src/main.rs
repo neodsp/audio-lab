@@ -5,7 +5,8 @@
 //! to show it, click its color to change it, right-click it for more.
 //!
 //! "New measurement" (Ctrl+N) opens the setup in the side bar: choose the devices, the speakers
-//! (outputs) and microphones (inputs), the sweep, and start. Each speaker plays a sweep, one
+//! (outputs) and microphones (inputs), the sweep, and start. Before, a play button per speaker
+//! tells which is which, and "Check levels" meters the inputs. Each speaker plays a sweep, one
 //! after another, while all mics record. Escape goes back to the list, from the setup and from
 //! the averaging.
 //!
@@ -38,6 +39,7 @@
 
 mod app;
 mod average;
+mod check;
 mod curves;
 mod devices;
 mod live;

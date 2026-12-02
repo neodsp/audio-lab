@@ -19,6 +19,7 @@ use num::complex::Complex64;
 use serde::{Deserialize, Serialize};
 
 use crate::average::Method;
+use crate::check::{CheckRequest, TestSound};
 use crate::live::LiveRequest;
 use crate::room::{self, RoomAcoustics};
 
@@ -162,6 +163,39 @@ impl Settings {
         1 << self.sweep_exponent
     }
 
+    /// Why the loopback can't be used, if it can't: one of its channels is a speaker or
+    /// microphone.
+    pub fn loopback_problem(&self) -> Option<String> {
+        let loopback = self.loopback?;
+        [
+            (&self.outputs, loopback.output, "Output", "speaker"),
+            (&self.inputs, loopback.input, "Input", "microphone"),
+        ]
+        .into_iter()
+        .find(|(channels, channel, ..)| {
+            channels
+                .get(usize::from(*channel))
+                .is_some_and(|c| c.enabled)
+        })
+        .map(|(_, channel, way, kind)| {
+            format!(
+                "{way} {} is the loopback, it can't be a {kind} too.",
+                channel + 1
+            )
+        })
+    }
+
+    /// The range of the sweep that tests the cable of the loopback: the measurement's, or for
+    /// live ones what the noise covers.
+    pub fn cable_range(&self) -> Range<f64> {
+        if self.live {
+            let (low, high) = self.live_request().range();
+            low..high
+        } else {
+            self.freq_low..self.freq_high
+        }
+    }
+
     /// Why the measurement can't start, if it can't.
     pub fn problem(&self) -> Option<String> {
         if !self.outputs.iter().any(|c| c.enabled) {
@@ -182,21 +216,8 @@ impl Settings {
                 return Some(format!("Two {kind}s are called “{name}”."));
             }
         }
-        if let Some(loopback) = self.loopback {
-            for (channels, channel, way, kind) in [
-                (&self.outputs, loopback.output, "Output", "speaker"),
-                (&self.inputs, loopback.input, "Input", "microphone"),
-            ] {
-                if channels
-                    .get(usize::from(channel))
-                    .is_some_and(|c| c.enabled)
-                {
-                    return Some(format!(
-                        "{way} {} is the loopback, it can't be a {kind} too.",
-                        channel + 1
-                    ));
-                }
-            }
+        if let Some(problem) = self.loopback_problem() {
+            return Some(problem);
         }
         let nyquist = f64::from(self.sample_rate) / 2.0;
         if !self.live
@@ -250,6 +271,28 @@ impl Settings {
             time_zero: self.time_zero(),
             loopback: self.loopback,
             travel: self.travel_ms / 1000.0,
+        }
+    }
+
+    /// What a check before the measurement needs: all inputs, also those not chosen, to find
+    /// the one a microphone is connected to.
+    pub fn check_request(&self) -> CheckRequest {
+        CheckRequest {
+            device: self.device(),
+            num_outputs: self.outputs.len() as u16,
+            // a stream needs an input, also only to find the speakers
+            inputs: (0..self.inputs.len().max(1) as u16).collect(),
+            loopback: self.loopback,
+            sample_rate: f64::from(self.sample_rate),
+        }
+    }
+
+    /// What the measurement plays.
+    pub fn test_sound(&self) -> TestSound {
+        if self.live {
+            TestSound::Noise
+        } else {
+            TestSound::Sweep(self.freq_low..self.freq_high)
         }
     }
 
@@ -573,16 +616,18 @@ impl Job {
     }
 }
 
-/// Plays the sweeps and records, or simulates that, and finds the responses. Blocks until done,
-/// or until `cancel` is set.
-pub fn run(request: &Request, cancel: &AtomicBool) -> Result<Outcome, String> {
-    let stopped = || cancel.load(Ordering::Relaxed);
-    let sample_rate = request.sample_rate;
-    let sweep = generate_sweep(
-        request.sweep_len,
-        request.range.clone(),
+/// The sweep of a measurement, `len` samples over `range` (Hz).
+pub fn sweep(
+    len: usize,
+    range: Range<f64>,
+    amplitude: f64,
+    sample_rate: f64,
+) -> Result<TimeSignal, String> {
+    generate_sweep(
+        len,
+        range,
         SweepConfig {
-            amplitude: 10f64.powf(request.level_db / 20.0),
+            amplitude,
             sample_rate,
             num_channels: 1,
             // a full cycle of 20 Hz, so the sweep doesn't start with a click
@@ -591,7 +636,20 @@ pub fn run(request: &Request, cancel: &AtomicBool) -> Result<Outcome, String> {
             sweep_type: SweepType::Exponential,
         },
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| error.to_string())
+}
+
+/// Plays the sweeps and records, or simulates that, and finds the responses. Blocks until done,
+/// or until `cancel` is set.
+pub fn run(request: &Request, cancel: &AtomicBool) -> Result<Outcome, String> {
+    let stopped = || cancel.load(Ordering::Relaxed);
+    let sample_rate = request.sample_rate;
+    let sweep = sweep(
+        request.sweep_len,
+        request.range.clone(),
+        10f64.powf(request.level_db / 20.0),
+        sample_rate,
+    )?;
 
     let config = SequenceConfig {
         // the loopback last
@@ -854,7 +912,7 @@ pub fn peak_index(signal: &TimeSignal) -> usize {
 }
 
 /// One channel of `signal` as a mono signal.
-fn channel(signal: &TimeSignal, index: usize) -> TimeSignal {
+pub fn channel(signal: &TimeSignal, index: usize) -> TimeSignal {
     let data = signal.channel(index).to_owned().insert_axis(Axis(0));
     TimeSignal::new(data, signal.sample_rate()).expect("valid sample rate")
 }
@@ -1201,6 +1259,22 @@ mod tests {
         settings.live_from_loopback = false;
         assert_eq!(settings.live_request().travel_ms, None);
         assert_eq!(settings.live_request().loopback, settings.loopback);
+    }
+
+    #[test]
+    fn a_check_meters_every_input() {
+        let mut settings = two_by_two(TimeZero::OwnPeak);
+        let request = settings.check_request();
+        assert_eq!(request.inputs, [0, 1, 2, 3]);
+        assert_eq!(request.num_outputs, 4);
+        // choosing another microphone doesn't start it over
+        settings.inputs[1].enabled = true;
+        assert_eq!(settings.check_request(), request);
+        settings.inputs.clear();
+        assert_eq!(settings.check_request().inputs, [0]);
+        assert_eq!(settings.test_sound(), TestSound::Sweep(20.0..20_000.0));
+        settings.live = true;
+        assert_eq!(settings.test_sound(), TestSound::Noise);
     }
 
     #[test]

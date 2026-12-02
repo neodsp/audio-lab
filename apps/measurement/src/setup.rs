@@ -1,6 +1,9 @@
 //! The setup of a new measurement, in the side bar: sweep or live, devices, speakers and
-//! microphones, the sweep or the noise.
+//! microphones, the sweep or the noise. Plays test sounds and meters the inputs before it starts.
 
+use std::time::Duration;
+
+use audio_lab::signal::playback::DeviceConfig;
 use gpui_kit::base::FocusableExt as _;
 use gpui_kit::base::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
@@ -17,11 +20,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::info_card;
+use crate::check::{Cable, Check, CheckRequest, Meter, Rating};
 use crate::devices::{self, DeviceList};
 use crate::live::{LiveRequest, period_len};
 use crate::measure::{self, Channel, Loopback, Request, Settings, TimeZero, is_marked, same_name};
 use crate::theme::palette;
 
+/// How often the meters of a check update.
+const METER_UPDATE: Duration = Duration::from_millis(50);
 /// Width of the labels in front of the controls.
 const LABEL_WIDTH: f32 = 84.0;
 
@@ -49,7 +55,20 @@ type ChoiceState<T> = Entity<SelectState<Vec<Choice<T>>>>;
 pub enum SetupEvent {
     Start(Request),
     StartLive(LiveRequest),
+    /// Start a check, with what to do first.
+    Check(FirstCheck),
     Close,
+}
+
+/// What a check does once it has started.
+#[derive(Clone, Copy)]
+pub enum FirstCheck {
+    /// Only meter the inputs.
+    Levels,
+    /// Play the test sound on an output.
+    Play(u16),
+    /// Test the cable of the loopback.
+    Cable,
 }
 
 /// A speaker or microphone in the setup: its name field.
@@ -95,6 +114,22 @@ pub struct Setup {
     travel: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
     _scan: Option<Task<()>>,
+    /// The check of the speakers and levels, while it runs.
+    check: Option<Check>,
+    _check_ticker: Option<Task<()>>,
+    /// What the last cable test found, and for which device, loopback and sample rate.
+    cable: Option<(CableKey, Cable)>,
+}
+
+/// What a cable test is valid for.
+type CableKey = (Option<DeviceConfig>, Option<Loopback>, f64);
+
+fn cable_key(request: &CheckRequest) -> CableKey {
+    (
+        request.device.clone(),
+        request.loopback,
+        request.sample_rate,
+    )
 }
 
 impl EventEmitter<SetupEvent> for Setup {}
@@ -306,6 +341,9 @@ impl Setup {
             travel,
             _subscriptions: subscriptions,
             _scan: None,
+            check: None,
+            _check_ticker: None,
+            cable: None,
         };
         setup.update_sweep_lengths(window, cx);
         setup.update_averaging(window, cx);
@@ -401,6 +439,7 @@ impl Setup {
 
     /// Starts listing the devices in the background.
     fn scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_check(cx);
         self.devices = DeviceList::Scanning;
         cx.notify();
         self._scan = Some(cx.spawn_in(window, async move |this, cx| {
@@ -538,6 +577,8 @@ impl Setup {
 
     fn start(&mut self, cx: &mut Context<Self>) {
         if self.problem().is_none() {
+            // the measurement needs the device
+            self.stop_check(cx);
             self.error = None;
             cx.emit(if self.settings.live {
                 SetupEvent::StartLive(self.settings.live_request())
@@ -545,6 +586,180 @@ impl Setup {
                 SetupEvent::Start(self.settings.request())
             });
         }
+    }
+
+    /// Opens the device to meter the inputs, and does what to do `first`.
+    pub fn start_check(&mut self, first: FirstCheck, cx: &mut Context<Self>) {
+        self.error = None;
+        match Check::start(self.settings.check_request(), self.settings.level_db) {
+            Ok(check) => self.check = Some(check),
+            Err(error) => {
+                self.stop_check(cx);
+                self.set_error(Some(error), cx);
+                return;
+            }
+        }
+        self._check_ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(METER_UPDATE).await;
+                if this.update(cx, |this, cx| this.check_tick(cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+        match first {
+            FirstCheck::Levels => {}
+            FirstCheck::Play(output) => self.play(output, cx),
+            FirstCheck::Cable => self.test_cable(cx),
+        }
+        cx.notify();
+    }
+
+    /// Lets go of the device.
+    pub fn stop_check(&mut self, cx: &mut Context<Self>) {
+        if self.check.take().is_some() {
+            cx.notify();
+        }
+        self._check_ticker = None;
+    }
+
+    fn check_tick(&mut self, cx: &mut Context<Self>) {
+        let Some(check) = &mut self.check else { return };
+        // another device, loopback or sample rate
+        if check.request != self.settings.check_request() {
+            // the old stream goes first
+            self.check = None;
+            self.start_check(FirstCheck::Levels, cx);
+            return;
+        }
+        check.set_level(self.settings.level_db);
+        if let Err(error) = check.poll() {
+            self.stop_check(cx);
+            self.set_error(Some(error), cx);
+        } else if let Some(cable) = check.take_cable() {
+            self.cable = Some((cable_key(&check.request), cable));
+        }
+        cx.notify();
+    }
+
+    /// Tests the cable of the loopback, or stops the test.
+    fn test_cable(&mut self, cx: &mut Context<Self>) {
+        let range = self.settings.cable_range();
+        let Some(check) = &mut self.check else {
+            cx.emit(SetupEvent::Check(FirstCheck::Cable));
+            return;
+        };
+        if check.is_testing_cable() {
+            check.stop_playing();
+        } else {
+            // the result of the last test doesn't count anymore
+            self.cable = None;
+            self.error = check.test_cable(range).err();
+        }
+        cx.notify();
+    }
+
+    /// The button that tests the cable of the loopback, and what it found.
+    fn render_cable(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let testing = self.check.as_ref().is_some_and(Check::is_testing_cable);
+        let key = cable_key(&self.settings.check_request());
+        let found = self
+            .cable
+            .as_ref()
+            .filter(|(tested, _)| *tested == key)
+            .map(|(_, cable)| *cable);
+        let (text, color): (SharedString, Hsla) = if testing {
+            ("Testing…".into(), palette::text_muted(cx))
+        } else {
+            match found {
+                None => ("Not tested".into(), palette::text_placeholder(cx)),
+                Some(Cable::Ok { latency_ms }) => (
+                    format!("Cable OK, latency {latency_ms:.1} ms").into(),
+                    palette::success(cx),
+                ),
+                Some(Cable::NoSignal) => (
+                    "No signal: check the cable and channels".into(),
+                    palette::warning(cx),
+                ),
+                Some(Cable::Clipping) => {
+                    ("Clipping: lower the input gain".into(), palette::error(cx))
+                }
+            }
+        };
+        h_flex()
+            .gap_2()
+            .child(
+                Button::new("test-cable")
+                    .outline()
+                    .xsmall()
+                    .flex_shrink_0()
+                    .icon(if testing {
+                        IconName::Square
+                    } else {
+                        IconName::Play
+                    })
+                    .label(if testing { "Stop" } else { "Test cable" })
+                    // a sound on a speaker by mistake
+                    .disabled(self.settings.loopback_problem().is_some())
+                    .on_click(cx.listener(|this, _, _, cx| this.test_cable(cx))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(color)
+                    .child(text),
+            )
+    }
+
+    /// Plays the test sound on `output`, or stops it there.
+    fn play(&mut self, output: u16, cx: &mut Context<Self>) {
+        let sound = self.settings.test_sound();
+        let Some(check) = &mut self.check else {
+            cx.emit(SetupEvent::Check(FirstCheck::Play(output)));
+            return;
+        };
+        if check.playing() == Some(output) {
+            check.stop_playing();
+        } else {
+            let result = check.play(output, &sound);
+            self.error = result.err();
+        }
+        cx.notify();
+    }
+
+    /// The meter of `input`, while a check runs.
+    fn render_meter(&self, input: u16, cx: &App) -> Option<Div> {
+        let check = self.check.as_ref()?;
+        let meter = check.meters.iter().find(|m| m.input == input)?;
+        Some(level_meter(meter, self.settings.live, cx))
+    }
+
+    /// The button that starts and stops the check, and what the levels mean.
+    fn render_check_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let checking = self.check.is_some();
+        h_flex()
+            .gap_1()
+            .child(
+                Button::new("check-levels")
+                    .ghost()
+                    .xsmall()
+                    .label(if checking {
+                        "Stop check"
+                    } else {
+                        "Check levels"
+                    })
+                    .selected(checking)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.check.is_some() {
+                            this.stop_check(cx);
+                        } else {
+                            cx.emit(SetupEvent::Check(FirstCheck::Levels));
+                        }
+                    })),
+            )
+            .child(levels_info(self.settings.live, cx))
     }
 
     /// Sweep or live.
@@ -680,6 +895,8 @@ impl Setup {
         };
         let prefix = if outputs { "output" } else { "input" };
         let edited = self.edited[usize::from(!outputs)];
+        let playing = self.check.as_ref().and_then(Check::playing);
+        let loopback = self.settings.loopback.map(|l| l.output);
         v_flex()
             .gap_1()
             .children(
@@ -730,6 +947,35 @@ impl Setup {
                                     cx,
                                 ))
                             })
+                            // the loopback has a test of its own
+                            .when(outputs && loopback != Some(index as u16), |this| {
+                                let output = index as u16;
+                                let playing = playing == Some(output);
+                                this.child(
+                                    Button::new(("play", index))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(if playing {
+                                            IconName::Square
+                                        } else {
+                                            IconName::Play
+                                        })
+                                        .tooltip(if playing {
+                                            "Stop"
+                                        } else {
+                                            "Play a test sound here, at the level below"
+                                        })
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.play(output, cx)
+                                            }),
+                                        ),
+                                )
+                            })
+                            // also of those not chosen, to find the one a mic is connected to
+                            .when(!outputs, |this| {
+                                this.children(self.render_meter(index as u16, cx))
+                            })
                     }),
             )
     }
@@ -755,6 +1001,7 @@ impl Setup {
                     Select::new(&self.loopback_output).small(),
                 ))
                 .child(row(cx, "Input", Select::new(&self.loopback_input).small()))
+                .child(self.render_cable(cx))
                 .child(hint(
                     cx,
                     "Connect no speaker to this output, switch phantom power off on this input, \
@@ -898,7 +1145,10 @@ impl Render for Setup {
                                 .child(self.render_devices(cx))
                                 .child(section(cx, "Speakers"))
                                 .child(self.render_channels(true, cx))
-                                .child(section(cx, "Microphones"))
+                                .child(with_info(
+                                    section(cx, "Microphones"),
+                                    self.render_check_button(cx),
+                                ))
                                 .child(self.render_channels(false, cx))
                                 .map(|this| {
                                     if self.settings.live {
@@ -1051,7 +1301,7 @@ fn sweep_lengths(sample_rate: u32) -> Vec<Choice<u32>> {
         .collect()
 }
 
-fn section(cx: &App, title: &'static str) -> impl IntoElement {
+fn section(cx: &App, title: &'static str) -> impl IntoElement + use<> {
     div()
         .pt_3()
         .pb_1()
@@ -1071,6 +1321,79 @@ fn with_info(control: impl IntoElement, info: impl IntoElement) -> impl IntoElem
 
 // The cards below: short, what matters most in the first sentence, and every option there is.
 
+fn levels_info(live: bool, cx: &App) -> impl IntoElement {
+    let (aim, colors, turn) = if live {
+        (
+            "A peak between -30 and -6 dBFS at each mic while a speaker plays. Press play at a \
+             speaker: it plays the noise of the measurement, at the same level.",
+            "Green: -30 to -6, as it should be. Gray: quieter; check the coherence of the live \
+             curves. Yellow: above -6, little headroom. Red: clipping.",
+            "The input gain first, then the level, in small steps. Noise is quieter than a sweep \
+             of the same level, but it plays all the time.",
+        )
+    } else {
+        (
+            "A peak between -20 and -6 dBFS at each mic while a speaker plays. Press play at a \
+             speaker: it plays a short sweep like the measurement, at the same level.",
+            "Green: -20 to -6, as it should be. Gray: quieter; a sweep in a quiet room still \
+             works down to about -40. Yellow: above -6, little headroom. Red: clipping.",
+            "The input gain first. Raise the level or the amplifier only if the mic stays too \
+             quiet. A long sweep can get a bit louder than the test.",
+        )
+    };
+    info_card(
+        "levels-info",
+        "Check levels",
+        [
+            (
+                "Find your mic",
+                "Tap it: the meter that moves is its input. Every input is metered, ticked or not.",
+            ),
+            ("What to aim for", aim),
+            ("Colors", colors),
+            ("What to turn", turn),
+        ],
+        cx,
+    )
+}
+
+/// A bar for the level now and the peak held, colored by how good the peak is.
+fn level_meter(meter: &Meter, live: bool, cx: &App) -> Div {
+    let rating = Rating::of(meter.held_db, live);
+    let color = match rating {
+        Rating::Low => palette::text_placeholder(cx),
+        Rating::Good => palette::success(cx),
+        Rating::Hot => palette::warning(cx),
+        Rating::Clipping => palette::error(cx),
+    };
+    // from -60 dBFS to full scale
+    let filled = ((meter.level_db + 60.0) / 60.0).clamp(0.0, 1.0) as f32;
+    h_flex()
+        .flex_shrink_0()
+        .gap_1()
+        .child(
+            div()
+                .w(px(48.0))
+                .h(px(6.0))
+                .rounded(px(3.0))
+                .overflow_hidden()
+                .bg(palette::border(cx))
+                .child(div().h_full().w(relative(filled)).bg(color)),
+        )
+        .child(
+            div()
+                .w(px(30.0))
+                .text_xs()
+                .text_right()
+                .text_color(color)
+                .child(match rating {
+                    Rating::Clipping => "clip".to_string(),
+                    _ if meter.held_db < -99.0 => "-∞".to_string(),
+                    _ => format!("{:.0}", meter.held_db),
+                }),
+        )
+}
+
 fn loopback_info(cx: &App) -> impl IntoElement {
     info_card(
         "loopback-info",
@@ -1089,6 +1412,11 @@ fn loopback_info(cx: &App) -> impl IntoElement {
             (
                 "Output and input",
                 "The two ends of the cable. They can't be a speaker or microphone too.",
+            ),
+            (
+                "Test cable",
+                "Plays a short sweep on this output only. OK means the measurement will find the \
+                 cable too.",
             ),
         ],
         cx,
