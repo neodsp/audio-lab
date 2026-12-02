@@ -16,6 +16,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::app::info_card;
 use crate::devices::{self, DeviceList};
 use crate::live::{LiveRequest, period_len};
 use crate::measure::{self, Channel, Loopback, Request, Settings, TimeZero, is_marked, same_name};
@@ -756,9 +757,8 @@ impl Setup {
                 .child(row(cx, "Input", Select::new(&self.loopback_input).small()))
                 .child(hint(
                     cx,
-                    "Plays along and takes the device latency out. Connect no speaker to \
-                     this output, switch phantom power off on this input, and start with \
-                     a low gain.",
+                    "Connect no speaker to this output, switch phantom power off on this input, \
+                     and start with a low gain.",
                 ))
             })
     }
@@ -800,34 +800,32 @@ impl Setup {
         };
         v_flex()
             .gap_2()
-            .map(|this| {
-                if live {
-                    this.child(
-                        Checkbox::new("live-from-loopback")
-                            .small()
-                            .label("Phase from the loopback")
-                            .checked(self.settings.live_from_loopback)
-                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                this.settings.live_from_loopback = *checked;
-                                cx.notify();
-                            })),
-                    )
-                } else {
-                    this.child(row(cx, "Time zero", Select::new(&self.time_zero).small()))
-                        .child(hint(
-                            cx,
-                            "The phase counts from here. Choose a speaker to compare the \
-                             phase between speakers of this run, e.g. a main speaker and a \
-                             sub.",
-                        ))
-                }
+            .child(if live {
+                with_info(
+                    Checkbox::new("live-from-loopback")
+                        .small()
+                        .label("Phase from the loopback")
+                        .checked(self.settings.live_from_loopback)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            this.settings.live_from_loopback = *checked;
+                            cx.notify();
+                        })),
+                    live_phase_info(cx),
+                )
+                .into_any_element()
+            } else {
+                row(
+                    cx,
+                    "Time zero",
+                    with_info(Select::new(&self.time_zero).small(), time_zero_info(cx)),
+                )
+                .into_any_element()
             })
             .when(from_loopback, |this| {
-                this.child(row(cx, "Travel time", number(cx, &self.travel, "ms")))
-                .child(hint(
+                this.child(row(
                     cx,
-                    "Taken out of the phase too, so it doesn't wrap too often: about 2.9 ms per \
-                     meter to the mic. Keep it the same to compare runs.",
+                    "Travel time",
+                    with_info(number(cx, &self.travel, "ms"), travel_info(cx)),
                 ))
             })
     }
@@ -911,7 +909,7 @@ impl Render for Setup {
                                             .child(self.render_sweep(cx))
                                     }
                                 })
-                                .child(section(cx, "Loopback"))
+                                .child(with_info(section(cx, "Loopback"), loopback_info(cx)))
                                 .child(self.render_loopback(cx))
                                 .when(self.has_phase_settings(), |this| {
                                     this.child(section(cx, "Phase"))
@@ -1061,6 +1059,114 @@ fn section(cx: &App, title: &'static str) -> impl IntoElement {
         .font_medium()
         .text_color(palette::text_muted(cx))
         .child(title)
+}
+
+/// A control with its info button at the right end.
+fn with_info(control: impl IntoElement, info: impl IntoElement) -> impl IntoElement {
+    h_flex()
+        .gap_1()
+        .child(div().flex_1().min_w_0().child(control))
+        .child(div().flex_shrink_0().child(info))
+}
+
+// The cards below: short, what matters most in the first sentence, and every option there is.
+
+fn loopback_info(cx: &App) -> impl IntoElement {
+    info_card(
+        "loopback-info",
+        "Loopback",
+        [
+            (
+                "What it does",
+                "Measures the delay of your sound card and takes it out. It needs a cable from a \
+                 free output to a free input.",
+            ),
+            (
+                "When to use it",
+                "To compare separate runs, or to see how long the sound really travels. To \
+                 compare speakers within one run you don't need it.",
+            ),
+            (
+                "Output and input",
+                "The two ends of the cable. They can't be a speaker or microphone too.",
+            ),
+        ],
+        cx,
+    )
+}
+
+fn time_zero_info(cx: &App) -> impl IntoElement {
+    info_card(
+        "time-zero-info",
+        "Time zero",
+        [
+            (
+                "What it does",
+                "Sets the moment the phase and group delay count from. The magnitude stays the \
+                 same.",
+            ),
+            (
+                "Peak of a speaker",
+                "To match speakers, e.g. a main and a sub. Their delay to each other stays \
+                 visible. Pick one with a sharp peak: a main, not the sub.",
+            ),
+            (
+                "Each response's own peak",
+                "To judge one speaker by itself. The delay between speakers is removed, so \
+                 don't align them with it.",
+            ),
+            (
+                "Loopback",
+                "To compare separate runs. Needs the loopback above; keep the mic and the travel \
+                 time the same.",
+            ),
+        ],
+        cx,
+    )
+}
+
+fn live_phase_info(cx: &App) -> impl IntoElement {
+    info_card(
+        "live-phase-info",
+        "Phase from the loopback",
+        [
+            (
+                "Off",
+                "For a single run, e.g. switching speakers on and off. Each mic's delay is found \
+                 once and kept.",
+            ),
+            (
+                "On",
+                "To compare with another live run or a sweep. Keep the mic and the travel time \
+                 the same. It also follows delay changes after dropouts.",
+            ),
+        ],
+        cx,
+    )
+}
+
+fn travel_info(cx: &App) -> impl IntoElement {
+    info_card(
+        "travel-info",
+        "Travel time",
+        [
+            (
+                "What it does",
+                "Takes the sound's way to the mic out of the phase, so it wraps less and is \
+                 easier to read. About 2.9 ms per meter.",
+            ),
+            (
+                "What to enter",
+                "The arrival time of your main speaker: the live panel and the info of a \
+                 measurement (IR peak) show it with the loopback on. 0 leaves it all in.",
+            ),
+            (
+                "When it matters",
+                "When you compare runs: use the same value in all of them.",
+            ),
+        ],
+        cx,
+    )
 }
 
 /// A label and its control.
