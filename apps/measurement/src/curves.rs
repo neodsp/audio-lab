@@ -120,7 +120,7 @@ impl Curves {
         }
     }
 
-    /// In ms, relative to the delay taken out of the phase: up to the impulse response's peak.
+    /// In ms, relative to the delay taken out of the phase: up to the time zero.
     pub fn group_delay_ms(&self, hz: f64) -> f64 {
         interpolate(&self.group_delay_ms, self.position(hz))
     }

@@ -129,14 +129,16 @@ pub fn average(responses: &[Response], method: Method) -> Result<Response, Strin
             (ir, 0.0, peak)
         }
         Method::Vector => {
-            let (ir, delay) = vector_average(responses, longest);
-            (ir, delay, delay)
+            let (ir, peak) = vector_average(responses, longest);
+            // the phase counts from as long before the peak as theirs do on average
+            let offset = responses.iter().map(|r| r.peak() - r.delay).sum::<f64>();
+            (ir, peak - offset / responses.len() as f64, peak)
         }
     };
     // the peak where the measurements have theirs on average, latency included
     let mean_peak = responses
         .iter()
-        .map(|r| r.start as f64 + r.delay)
+        .map(|r| r.start as f64 + r.peak())
         .sum::<f64>()
         / responses.len() as f64;
     let start = (mean_peak - peak).round().max(0.0) as usize;
@@ -210,13 +212,13 @@ fn minimum_phase(level_db: &[f64], len: usize, sample_rate: f64) -> TimeSignal {
 }
 
 /// The mean of the complex responses, each delayed so its peak lands on the latest one: the
-/// impulse response and the delay to the peak.
+/// impulse response and where its peak is.
 fn vector_average(responses: &[Response], longest: usize) -> (TimeSignal, f64) {
     let sample_rate = responses[0].impulse_response.sample_rate();
-    let latest = responses.iter().map(|r| r.delay).fold(0.0, f64::max);
+    let latest = responses.iter().map(Response::peak).fold(0.0, f64::max);
     let earliest = responses
         .iter()
-        .map(|r| r.delay)
+        .map(Response::peak)
         .fold(f64::INFINITY, f64::min);
     let spread = (latest - earliest).ceil() as usize;
     // room for the shifts, and as much again, so nothing wraps around
@@ -224,7 +226,7 @@ fn vector_average(responses: &[Response], longest: usize) -> (TimeSignal, f64) {
     let mut sum = vec![Complex64::new(0.0, 0.0); len / 2 + 1];
     for response in responses {
         let spectrum = padded(&response.impulse_response, len).to_freq();
-        let shift = latest - response.delay;
+        let shift = latest - response.peak();
         for ((total, h), f) in sum
             .iter_mut()
             .zip(spectrum.channel(0))
@@ -247,7 +249,7 @@ const REPEAT_SPREAD_MS: f64 = 1.0;
 pub fn peak_spread_ms(responses: &[Response]) -> f64 {
     let times = responses
         .iter()
-        .map(|r| (r.start as f64 + r.delay) / r.impulse_response.sample_rate() * 1000.0);
+        .map(|r| (r.start as f64 + r.peak()) / r.impulse_response.sample_rate() * 1000.0);
     let (low, high) = times.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), t| {
         (low.min(t), high.max(t))
     });
@@ -603,6 +605,22 @@ mod tests {
     }
 
     #[test]
+    fn the_vector_average_keeps_the_time_zero() {
+        let ir = room_ir();
+        let mut pair = [response(&ir, 1.0, 0), response(&ir, 1.0, 37)];
+        // the phase counts from 100 samples before the peak, e.g. from another speaker's
+        for response in &mut pair {
+            response.delay -= 100.0;
+        }
+        let average = average(&pair, Method::Vector).unwrap();
+        assert_eq!(average.peak() - average.delay, 100.0);
+        assert!((peak_spread_ms(&pair) - 37.0 / 48.0).abs() < 1e-9);
+        // aligned at the peaks all the same
+        let difference = gain_db(&average, &ir, 1000.0);
+        assert!(difference.abs() < 0.1, "{difference} dB");
+    }
+
+    #[test]
     fn simulated_measurements_average_with_their_room_acoustics() {
         let mut settings = crate::measure::Settings {
             simulated: true,
@@ -633,7 +651,7 @@ mod tests {
             let t30 = t30.t30.unwrap().seconds;
             assert!((0.3..0.4).contains(&t30), "{method:?}: {t30}");
             // the delays of the mics differ by about a millisecond: the average lies between
-            let latest = responses.iter().map(|r| r.start as f64 + r.delay);
+            let latest = responses.iter().map(|r| r.start as f64 + r.peak());
             let (low, high) =
                 latest.fold((f64::INFINITY, 0.0f64), |(l, h), t| (l.min(t), h.max(t)));
             let peak = average.start as f64 + average.delay;
