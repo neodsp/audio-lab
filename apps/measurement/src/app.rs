@@ -3703,6 +3703,21 @@ fn explainer(
     when_to_use: &'static str,
     cx: &App,
 ) -> impl IntoElement {
+    info_card(
+        id,
+        title,
+        [(heading, description), ("When to use it", when_to_use)],
+        cx,
+    )
+}
+
+/// An info button that opens a card on `title`, with a heading and a text per section.
+pub fn info_card<const N: usize>(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    sections: [(&'static str, &'static str); N],
+    cx: &App,
+) -> impl IntoElement {
     let id = id.into();
     let title: SharedString = title.into();
     let trigger = Button::new(ElementId::Name(format!("{id}-button").into()))
@@ -3734,8 +3749,11 @@ fn explainer(
                     .text_color(palette::text(cx))
                     .child(title.clone()),
             )
-            .child(section(heading, description, cx))
-            .child(section("When to use it", when_to_use, cx))
+            .children(
+                sections
+                    .into_iter()
+                    .map(|(heading, text)| section(heading, text, cx)),
+            )
     })
 }
 
