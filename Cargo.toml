@@ -84,3 +84,7 @@ all-features = true
 [workspace]
 # the measurement app, written with GPUI
 members = ["apps/measurement"]
+
+# until a release of audio-host has https://github.com/neodsp/audio-host/pull/6
+[patch.crates-io]
+audio-host = { git = "https://github.com/neodsp/audio-host", branch = "fix/pipewire-devices" }

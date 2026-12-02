@@ -30,7 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   measurement-app`): a side bar of all measurements, grouped by run, a setup panel for devices,
   speakers, mics and the sweep, and tabs for magnitude, phase and impulse responses. A simulated
   device lets you try it without hardware. A room acoustics tab plots T20, T30, EDT, C50, C80
-  or D50 of each sweep measurement per octave band.
+  or D50 of each sweep measurement per octave band. On Linux it uses PipeWire if it runs, else
+  ALSA.
 - `dsp::energy_decay_curve`: the Schroeder energy decay curve of an impulse response. It stops
   where the decay meets the noise floor, so the noise doesn't flatten the end of the curve.
   By default the stopping point is found with Lundeby's iterative method, which also subtracts
@@ -51,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `signal::playback` opens all channels of a device that can't open fewer, as with PipeWire.
 - Frequency plots on a log axis draw magnitudes at points evenly spaced on the axis, with an
   interpolation that doesn't overshoot, so the low end looks as smooth as the top. They start
   zoomed to the data instead of adding margins.
