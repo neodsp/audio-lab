@@ -3,6 +3,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use audio_lab::signal::measure::CLIPPING_LEVEL_DB;
 use chrono::{DateTime, Local};
 use gpui_kit::base::FocusableExt as _;
 use gpui_kit::base::Selectable as _;
@@ -1493,7 +1494,7 @@ impl MeasurementApp {
             // what the mics hear
             .children(run.group.measurements.iter().enumerate().map(|(index, m)| {
                 let peak = m.response.peak_db;
-                let clipping = peak >= -0.1;
+                let clipping = peak >= CLIPPING_LEVEL_DB;
                 let delay = delays.and_then(|delays| delays.get(index));
                 h_flex()
                     .gap_2()

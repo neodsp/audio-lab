@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use audio_lab::dsp::{ConvolveMode, DeconvolutionConfig, convolve, deconvolve, window_and_trim};
-use audio_lab::signal::measure::{SequenceConfig, Step};
+use audio_lab::signal::measure::{SequenceConfig, Step, clipping_channels};
 use audio_lab::signal::ndarray::{Array2, Axis};
 use audio_lab::signal::playback::{DeviceConfig, play_and_record_cancellable};
 use audio_lab::signal::{FreqSignal, SweepConfig, SweepType, TimeSignal, generate_sweep};
@@ -416,6 +416,7 @@ pub fn run(request: &Request, cancel: &AtomicBool) -> Result<Outcome, String> {
         warnings: Vec::new(),
     };
     for ((_, speaker), recording) in request.speakers.iter().zip(&recordings) {
+        let clipping = clipping_channels(recording);
         for (index, (_, mic)) in request.mics.iter().enumerate() {
             if stopped() {
                 return Err(STOPPED.into());
@@ -426,7 +427,7 @@ pub fn run(request: &Request, cancel: &AtomicBool) -> Result<Outcome, String> {
                 .channel(0)
                 .iter()
                 .fold(1e-12f64, |m, s| m.max(s.abs()));
-            if peak >= 1.0 {
+            if clipping[index] {
                 outcome.warnings.push(format!(
                     "{label}: the recording clips, lower the level or the input gain"
                 ));
