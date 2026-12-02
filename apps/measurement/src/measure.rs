@@ -163,6 +163,39 @@ impl Settings {
         1 << self.sweep_exponent
     }
 
+    /// Why the loopback can't be used, if it can't: one of its channels is a speaker or
+    /// microphone.
+    pub fn loopback_problem(&self) -> Option<String> {
+        let loopback = self.loopback?;
+        [
+            (&self.outputs, loopback.output, "Output", "speaker"),
+            (&self.inputs, loopback.input, "Input", "microphone"),
+        ]
+        .into_iter()
+        .find(|(channels, channel, ..)| {
+            channels
+                .get(usize::from(*channel))
+                .is_some_and(|c| c.enabled)
+        })
+        .map(|(_, channel, way, kind)| {
+            format!(
+                "{way} {} is the loopback, it can't be a {kind} too.",
+                channel + 1
+            )
+        })
+    }
+
+    /// The range of the sweep that tests the cable of the loopback: the measurement's, or for
+    /// live ones what the noise covers.
+    pub fn cable_range(&self) -> Range<f64> {
+        if self.live {
+            let (low, high) = self.live_request().range();
+            low..high
+        } else {
+            self.freq_low..self.freq_high
+        }
+    }
+
     /// Why the measurement can't start, if it can't.
     pub fn problem(&self) -> Option<String> {
         if !self.outputs.iter().any(|c| c.enabled) {
@@ -183,21 +216,8 @@ impl Settings {
                 return Some(format!("Two {kind}s are called “{name}”."));
             }
         }
-        if let Some(loopback) = self.loopback {
-            for (channels, channel, way, kind) in [
-                (&self.outputs, loopback.output, "Output", "speaker"),
-                (&self.inputs, loopback.input, "Input", "microphone"),
-            ] {
-                if channels
-                    .get(usize::from(channel))
-                    .is_some_and(|c| c.enabled)
-                {
-                    return Some(format!(
-                        "{way} {} is the loopback, it can't be a {kind} too.",
-                        channel + 1
-                    ));
-                }
-            }
+        if let Some(problem) = self.loopback_problem() {
+            return Some(problem);
         }
         let nyquist = f64::from(self.sample_rate) / 2.0;
         if !self.live
@@ -898,7 +918,7 @@ pub fn peak_index(signal: &TimeSignal) -> usize {
 }
 
 /// One channel of `signal` as a mono signal.
-fn channel(signal: &TimeSignal, index: usize) -> TimeSignal {
+pub fn channel(signal: &TimeSignal, index: usize) -> TimeSignal {
     let data = signal.channel(index).to_owned().insert_axis(Axis(0));
     TimeSignal::new(data, signal.sample_rate()).expect("valid sample rate")
 }

@@ -1,5 +1,5 @@
 //! Checks before a measurement: plays a short test sound on one output at a time, to tell the
-//! speakers apart, and meters the inputs.
+//! speakers apart, meters the inputs, and tests the cable of a loopback.
 //!
 //! The test sound is what the measurement will play, at its level: noise of the same peak level
 //! has much less power than a sweep, so it would let a sweep clip that looked fine.
@@ -10,22 +10,25 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
-use audio_lab::dsp::{ConvolveMode, convolve};
+use audio_lab::dsp::{ConvolveMode, DeconvolutionConfig, convolve, deconvolve};
 use audio_lab::signal::TimeSignal;
 use audio_lab::signal::audio_blocks::AudioBlockMut;
-use audio_lab::signal::measure::{NoiseSource, NoiseSourceConfig};
+use audio_lab::signal::measure::{LiveSnapshot, NoiseSource, NoiseSourceConfig};
 use audio_lab::signal::ndarray::Array2;
 use audio_lab::signal::playback::{DeviceConfig, LiveSession, LiveSessionConfig};
 
 use crate::live::{db_to_gain, period_len};
 use crate::measure::{
-    CLIPPING_LEVEL_DB, Lcg, Loopback, SIMULATED_LATENCY_MS, simulated_room, sweep,
+    CLIPPING_LEVEL_DB, Lcg, Loopback, SIMULATED_LATENCY_MS, channel, loopback_latency,
+    simulated_room, sweep,
 };
 
 /// How long the test sound is, in seconds.
 const TEST_SECONDS: f64 = 1.0;
 /// How long the test sound takes to fade when it is stopped, and the noise at its ends.
 const FADE: Duration = Duration::from_millis(20);
+/// How long to record after the test sound on a loopback, in seconds: longer than the latency.
+const CABLE_TAIL_SECONDS: f64 = 0.6;
 /// How long a meter holds its peak.
 const HOLD: Duration = Duration::from_secs(3);
 /// Below this peak level, a mic is too quiet or not the right one.
@@ -83,6 +86,24 @@ impl TestSound {
             }
         }
     }
+}
+
+/// What the test of a loopback's cable found.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Cable {
+    /// The signal comes back, after this many ms.
+    Ok {
+        latency_ms: f64,
+    },
+    NoSignal,
+    Clipping,
+}
+
+/// A test of the loopback's cable, while it runs.
+struct CableTest {
+    range: Range<f64>,
+    /// When its sound ended.
+    ended: Option<Instant>,
 }
 
 /// How good a peak level is for a measurement.
@@ -152,6 +173,9 @@ pub struct Check {
     /// The number given last.
     last: u32,
     polled: Instant,
+    cable: Option<CableTest>,
+    /// What the cable test found, until it is picked up.
+    found: Option<Cable>,
 }
 
 enum Source {
@@ -182,11 +206,15 @@ impl Check {
                     inputs: request.inputs.clone(),
                     num_output_channels: request.num_outputs,
                     sample_rate: request.sample_rate,
-                    history: Duration::from_secs(2),
+                    // a whole cable test, with the time between two polls
+                    history: Duration::from_secs(4),
                 };
-                let session =
-                    LiveSession::start(move |output, _| player.fill(output), &config, device)
-                        .map_err(|error| error.to_string())?;
+                let session = LiveSession::start(
+                    move |output, reference| player.fill(output, reference),
+                    &config,
+                    device,
+                )
+                .map_err(|error| error.to_string())?;
                 Source::Device {
                     session: Box::new(session),
                     commands,
@@ -212,6 +240,8 @@ impl Check {
             output: 0,
             last: 0,
             polled: now,
+            cable: None,
+            found: None,
         })
     }
 
@@ -250,8 +280,29 @@ impl Check {
             Source::Simulated(simulation) => simulation.play(&self.request, output, &samples)?,
         }
         self.output = output;
+        self.cable = None;
         self.playing.store(self.last, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Tests the cable of the loopback: plays a sweep over `range` (Hz) on its output only.
+    /// [`take_cable`](Self::take_cable) tells the result.
+    pub fn test_cable(&mut self, range: Range<f64>) -> Result<(), String> {
+        let Some(loopback) = self.request.loopback else {
+            return Ok(());
+        };
+        self.play(loopback.output, &TestSound::Sweep(range.clone()))?;
+        self.cable = Some(CableTest { range, ended: None });
+        Ok(())
+    }
+
+    pub fn is_testing_cable(&self) -> bool {
+        self.cable.is_some()
+    }
+
+    /// What a cable test that finished found, once.
+    pub fn take_cable(&mut self) -> Option<Cable> {
+        self.found.take()
     }
 
     pub fn stop_playing(&mut self) {
@@ -260,6 +311,7 @@ impl Check {
             Source::Device { commands, .. } => drop(commands.try_send(Command::Stop)),
             Source::Simulated(simulation) => simulation.heard = None,
         }
+        self.cable = None;
         self.playing.store(0, Ordering::Relaxed);
     }
 
@@ -270,27 +322,83 @@ impl Check {
         let seconds = now.duration_since(self.polled).as_secs_f64() * 1.5 + 0.02;
         let frames = (seconds * self.request.sample_rate) as usize;
         self.polled = now;
-        let inputs = match &mut self.source {
+        match &self.source {
             Source::Device { session, .. } => {
                 if let Some(error) = session.status().error {
                     return Err(error.to_string());
                 }
-                session.latest(frames).inputs
             }
             Source::Simulated(simulation) => {
-                let gain = f64::from(f32::from_bits(self.gain.load(Ordering::Relaxed)));
                 if simulation.is_over(now) {
                     self.playing.store(0, Ordering::Relaxed);
                 }
+            }
+        }
+        let inputs = self.latest(frames, now).inputs;
+        for (meter, samples) in self.meters.iter_mut().zip(inputs.channel_iter()) {
+            meter.update(peak_db(samples.iter()).max(SILENCE_DB), now);
+        }
+        self.poll_cable(now)
+    }
+
+    /// The most recent `frames`, with what was played as the reference.
+    fn latest(&mut self, frames: usize, now: Instant) -> LiveSnapshot {
+        match &mut self.source {
+            Source::Device { session, .. } => session.latest(frames),
+            Source::Simulated(simulation) => {
+                let gain = f64::from(f32::from_bits(self.gain.load(Ordering::Relaxed)));
                 simulation.latest(&self.request, frames, gain, now)
             }
-        };
-        for (meter, samples) in self.meters.iter_mut().zip(inputs.channel_iter()) {
-            let peak = samples.iter().fold(0.0f64, |m, s| m.max(s.abs()));
-            meter.update((20.0 * peak.log10()).max(SILENCE_DB), now);
         }
+    }
+
+    /// Finishes the cable test, once its sound and the time it takes to come back are over.
+    fn poll_cable(&mut self, now: Instant) -> Result<(), String> {
+        let playing = self.playing().is_some();
+        let Some(test) = &mut self.cable else {
+            return Ok(());
+        };
+        if playing {
+            return Ok(());
+        }
+        let ended = *test.ended.get_or_insert(now);
+        let since = now.duration_since(ended).as_secs_f64();
+        if since < CABLE_TAIL_SECONDS {
+            return Ok(());
+        }
+        let range = test.range.clone();
+        self.cable = None;
+        // from before the sound: how long ago it ended is only known to within a poll
+        let seconds = TEST_SECONDS + since + 0.5;
+        let snapshot = self.latest((seconds * self.request.sample_rate) as usize, now);
+        self.found = Some(self.rate_cable(&snapshot, range)?);
         Ok(())
     }
+
+    /// Looks for what was played on the loopback's input, like a measurement does.
+    fn rate_cable(&self, snapshot: &LiveSnapshot, range: Range<f64>) -> Result<Cable, String> {
+        let input = self.request.loopback.map(|l| l.input);
+        let Some(index) = self.request.inputs.iter().position(|&i| Some(i) == input) else {
+            return Ok(Cable::NoSignal);
+        };
+        let recorded = channel(&snapshot.inputs, index);
+        if peak_db(recorded.channel(0).iter()) >= CLIPPING_LEVEL_DB {
+            return Ok(Cable::Clipping);
+        }
+        let config = DeconvolutionConfig::default().with_frequency_range(range.clone());
+        let ir = deconvolve(&recorded, &snapshot.reference, &config)
+            .map_err(|error| error.to_string())?;
+        Ok(match loopback_latency(&ir, &range) {
+            Some(samples) => Cable::Ok {
+                latency_ms: samples as f64 / self.request.sample_rate * 1000.0,
+            },
+            None => Cable::NoSignal,
+        })
+    }
+}
+
+fn peak_db<'a>(samples: impl Iterator<Item = &'a f64>) -> f64 {
+    20.0 * samples.fold(0.0f64, |m, s| m.max(s.abs())).log10()
 }
 
 enum Command {
@@ -341,7 +449,8 @@ impl Player {
         }
     }
 
-    fn fill(&mut self, output: &mut impl AudioBlockMut<f32>) {
+    /// Writes what it plays to `reference` too, which starts silent.
+    fn fill(&mut self, output: &mut impl AudioBlockMut<f32>, reference: &mut [f32]) {
         for channel in 0..output.num_channels() {
             output.channel_iter_mut(channel).for_each(|s| *s = 0.0);
         }
@@ -378,9 +487,13 @@ impl Player {
                 continue;
             };
             sound.position += 1;
+            let sample = sample * gain * self.fade;
+            if let Some(reference) = reference.get_mut(frame) {
+                *reference = sample;
+            }
             for channel in [Some(sound.output), sound.loopback].into_iter().flatten() {
                 if channel < output.num_channels() {
-                    *output.sample_mut(channel, frame) = sample * gain * self.fade;
+                    *output.sample_mut(channel, frame) = sample;
                 }
             }
         }
@@ -399,6 +512,8 @@ struct Simulation {
 /// What each input hears of a test sound at a peak level of 1.
 struct Heard {
     since: Instant,
+    /// The sound itself.
+    sound: Vec<f64>,
     inputs: Vec<Vec<f64>>,
 }
 
@@ -432,6 +547,7 @@ impl Simulation {
             .collect::<Result<_, String>>()?;
         self.heard = Some(Heard {
             since: Instant::now(),
+            sound: sound.channel(0).to_vec(),
             inputs,
         });
         Ok(())
@@ -450,20 +566,30 @@ impl Simulation {
         frames: usize,
         gain: f64,
         now: Instant,
-    ) -> TimeSignal {
-        let mut data = Array2::zeros((request.inputs.len(), frames));
-        for (index, mut row) in data.rows_mut().into_iter().enumerate() {
-            for (i, sample) in row.iter_mut().enumerate() {
-                let sound = self.heard.as_ref().and_then(|heard| {
-                    let elapsed = now.duration_since(heard.since).as_secs_f64();
-                    let end = (elapsed * request.sample_rate) as usize;
-                    let at = (end + i).checked_sub(frames)?;
-                    heard.inputs[index].get(at)
-                });
-                *sample = gain * sound.unwrap_or(&0.0) + 1e-4 * self.background.next();
-            }
+    ) -> LiveSnapshot {
+        let rate = request.sample_rate;
+        let heard = self.heard.as_ref();
+        let end = heard.map_or(0, |heard| {
+            (now.duration_since(heard.since).as_secs_f64() * rate) as usize
+        });
+        // sample `i` of the snapshot in what was heard since the sound started
+        let at = |samples: &[f64], i: usize| {
+            (end + i)
+                .checked_sub(frames)
+                .and_then(|at| samples.get(at))
+                .map_or(0.0, |s| gain * s)
+        };
+        let background = &mut self.background;
+        let inputs = Array2::from_shape_fn((request.inputs.len(), frames), |(index, i)| {
+            heard.map_or(0.0, |heard| at(&heard.inputs[index], i)) + 1e-4 * background.next()
+        });
+        let reference = Array2::from_shape_fn((1, frames), |(_, i)| {
+            heard.map_or(0.0, |heard| at(&heard.sound, i))
+        });
+        LiveSnapshot {
+            inputs: TimeSignal::new(inputs, rate).expect("valid sample rate"),
+            reference: TimeSignal::new(reference, rate).expect("valid sample rate"),
         }
-        TimeSignal::new(data, request.sample_rate).expect("valid sample rate")
     }
 }
 
@@ -494,7 +620,7 @@ mod tests {
     /// The frames of `channel` of the next block of `len`.
     fn block(player: &mut Player, channel: u16, len: usize) -> Vec<f32> {
         let mut output = Interleaved::<f32>::new(3, len);
-        player.fill(&mut output);
+        player.fill(&mut output, &mut vec![0.0; len]);
         (0..len).map(|i| output.sample(channel, i)).collect()
     }
 
@@ -506,7 +632,9 @@ mod tests {
         with_loopback.loopback = Some(2);
         sender.try_send(Command::Play(with_loopback)).ok().unwrap();
         let mut output = Interleaved::<f32>::new(3, 50);
-        player.fill(&mut output);
+        let mut reference = vec![0.0; 50];
+        player.fill(&mut output, &mut reference);
+        assert!(reference.iter().all(|&s| s == 0.5));
         for i in 0..50 {
             assert_eq!(output.sample(0, i), 0.5);
             assert_eq!(output.sample(1, i), 0.0);
@@ -532,7 +660,7 @@ mod tests {
             .ok()
             .unwrap();
         let mut output = Interleaved::<f32>::new(3, 40);
-        player.fill(&mut output);
+        player.fill(&mut output, &mut [0.0; 40]);
         let first: Vec<f32> = (0..40).map(|i| output.sample(0, i)).collect();
         assert!(first[0] < 0.5 && first[0] > 0.4, "{first:?}");
         assert!(first.windows(2).all(|w| w[1] <= w[0]));
@@ -602,6 +730,89 @@ mod tests {
         // a higher one at once
         meter.update(-3.0, start + Duration::from_secs(5));
         assert_eq!(meter.held_db, -3.0);
+    }
+
+    /// A check of the simulated device with a loopback.
+    fn looped() -> Check {
+        let request = CheckRequest {
+            device: None,
+            num_outputs: 4,
+            inputs: vec![0, 3],
+            loopback: Some(Loopback {
+                output: 3,
+                input: 3,
+            }),
+            sample_rate: 48_000.0,
+        };
+        Check::start(request, -12.0).unwrap()
+    }
+
+    /// Lets `seconds` pass for the sound and the cable test of a simulated check.
+    fn pass(check: &mut Check, seconds: f64) {
+        let ago = Duration::from_secs_f64(seconds);
+        if let Source::Simulated(simulation) = &mut check.source
+            && let Some(heard) = &mut simulation.heard
+        {
+            heard.since -= ago;
+        }
+        if let Some(ended) = check.cable.as_mut().and_then(|test| test.ended.as_mut()) {
+            *ended -= ago;
+        }
+        check.poll().unwrap();
+    }
+
+    #[test]
+    fn the_cable_test_tells_the_latency() {
+        for range in [20.0..20_000.0, 20.0..200.0] {
+            let mut check = looped();
+            check.test_cable(range).unwrap();
+            assert_eq!(check.playing(), Some(3));
+            pass(&mut check, 0.5);
+            assert!(check.is_testing_cable());
+            pass(&mut check, 0.6);
+            assert_eq!(check.playing(), None);
+            assert!(check.is_testing_cable(), "the end is still to come back");
+            pass(&mut check, 0.7);
+            assert!(!check.is_testing_cable());
+            let Some(Cable::Ok { latency_ms }) = check.take_cable() else {
+                panic!("the cable is there");
+            };
+            assert!(
+                (latency_ms - SIMULATED_LATENCY_MS).abs() < 0.05,
+                "{latency_ms}"
+            );
+            // told once
+            assert_eq!(check.take_cable(), None);
+        }
+    }
+
+    #[test]
+    fn the_cable_test_tells_a_missing_signal_and_clipping() {
+        for (factor, expected) in [(0.0, Cable::NoSignal), (10.0, Cable::Clipping)] {
+            let mut check = looped();
+            check.test_cable(20.0..20_000.0).unwrap();
+            if let Source::Simulated(simulation) = &mut check.source {
+                for sample in &mut simulation.heard.as_mut().unwrap().inputs[1] {
+                    *sample *= factor;
+                }
+            }
+            pass(&mut check, 1.1);
+            pass(&mut check, 0.7);
+            assert_eq!(check.take_cable(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn another_sound_ends_the_cable_test() {
+        let mut check = looped();
+        check.test_cable(20.0..20_000.0).unwrap();
+        check.play(0, &TestSound::Noise).unwrap();
+        assert!(!check.is_testing_cable());
+        check.test_cable(20.0..20_000.0).unwrap();
+        check.stop_playing();
+        assert!(!check.is_testing_cable());
+        pass(&mut check, 3.0);
+        assert_eq!(check.take_cable(), None);
     }
 
     #[test]

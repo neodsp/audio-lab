@@ -36,7 +36,7 @@ use crate::panes::{Panes, Side, Target};
 use crate::plot::{FrequencyChanged, Links, Plot, PlotKind, Series, ToggleLink, Trace};
 use crate::room::{self, Parameter};
 use crate::session::{self, Imported};
-use crate::setup::{Setup, SetupEvent, hint, name_clash, next_name};
+use crate::setup::{FirstCheck, Setup, SetupEvent, hint, name_clash, next_name};
 use crate::theme::{self, ShownThemes, ThemeList, palette, trace_color};
 
 actions!(
@@ -563,7 +563,7 @@ impl MeasurementApp {
                 |this, _, event: &SetupEvent, window, cx| match event {
                     SetupEvent::Start(request) => this.start(request.clone(), window, cx),
                     SetupEvent::StartLive(request) => this.start_live(request.clone(), window, cx),
-                    SetupEvent::Check(output) => this.start_check(*output, cx),
+                    SetupEvent::Check(first) => this.start_check(*first, cx),
                     SetupEvent::Close => {
                         this.show_side_bar(SideBar::Measurements, cx);
                         cx.notify();
@@ -2101,9 +2101,8 @@ impl MeasurementApp {
         self.side_bar = side_bar;
     }
 
-    /// Starts the check of the setup, with the test sound on `output` if given, unless the
-    /// device is in use.
-    fn start_check(&mut self, output: Option<u16>, cx: &mut Context<Self>) {
+    /// Starts the check of the setup with what to do `first`, unless the device is in use.
+    fn start_check(&mut self, first: FirstCheck, cx: &mut Context<Self>) {
         if self.job.is_some() {
             return;
         }
@@ -2112,7 +2111,7 @@ impl MeasurementApp {
             if live {
                 setup.set_error(Some("Stop the live measurement first.".into()), cx);
             } else {
-                setup.start_check(output, cx);
+                setup.start_check(first, cx);
             }
         });
     }

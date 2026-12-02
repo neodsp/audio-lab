@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use audio_lab::signal::playback::DeviceConfig;
 use gpui_kit::base::FocusableExt as _;
 use gpui_kit::base::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
@@ -19,7 +20,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::info_card;
-use crate::check::{Check, Meter, Rating};
+use crate::check::{Cable, Check, CheckRequest, Meter, Rating};
 use crate::devices::{self, DeviceList};
 use crate::live::{LiveRequest, period_len};
 use crate::measure::{self, Channel, Loopback, Request, Settings, TimeZero, is_marked, same_name};
@@ -54,9 +55,20 @@ type ChoiceState<T> = Entity<SelectState<Vec<Choice<T>>>>;
 pub enum SetupEvent {
     Start(Request),
     StartLive(LiveRequest),
-    /// Check the levels, and play the test sound on an output if given.
-    Check(Option<u16>),
+    /// Start a check, with what to do first.
+    Check(FirstCheck),
     Close,
+}
+
+/// What a check does once it has started.
+#[derive(Clone, Copy)]
+pub enum FirstCheck {
+    /// Only meter the inputs.
+    Levels,
+    /// Play the test sound on an output.
+    Play(u16),
+    /// Test the cable of the loopback.
+    Cable,
 }
 
 /// A speaker or microphone in the setup: its name field.
@@ -105,6 +117,19 @@ pub struct Setup {
     /// The check of the speakers and levels, while it runs.
     check: Option<Check>,
     _check_ticker: Option<Task<()>>,
+    /// What the last cable test found, and for which device, loopback and sample rate.
+    cable: Option<(CableKey, Cable)>,
+}
+
+/// What a cable test is valid for.
+type CableKey = (Option<DeviceConfig>, Option<Loopback>, f64);
+
+fn cable_key(request: &CheckRequest) -> CableKey {
+    (
+        request.device.clone(),
+        request.loopback,
+        request.sample_rate,
+    )
 }
 
 impl EventEmitter<SetupEvent> for Setup {}
@@ -318,6 +343,7 @@ impl Setup {
             _scan: None,
             check: None,
             _check_ticker: None,
+            cable: None,
         };
         setup.update_sweep_lengths(window, cx);
         setup.update_averaging(window, cx);
@@ -562,8 +588,8 @@ impl Setup {
         }
     }
 
-    /// Opens the device to meter the inputs, and plays the test sound on `output` if given.
-    pub fn start_check(&mut self, output: Option<u16>, cx: &mut Context<Self>) {
+    /// Opens the device to meter the inputs, and does what to do `first`.
+    pub fn start_check(&mut self, first: FirstCheck, cx: &mut Context<Self>) {
         self.error = None;
         match Check::start(self.settings.check_request(), self.settings.level_db) {
             Ok(check) => self.check = Some(check),
@@ -581,8 +607,10 @@ impl Setup {
                 }
             }
         }));
-        if let Some(output) = output {
-            self.play(output, cx);
+        match first {
+            FirstCheck::Levels => {}
+            FirstCheck::Play(output) => self.play(output, cx),
+            FirstCheck::Cable => self.test_cable(cx),
         }
         cx.notify();
     }
@@ -601,22 +629,95 @@ impl Setup {
         if check.request != self.settings.check_request() {
             // the old stream goes first
             self.check = None;
-            self.start_check(None, cx);
+            self.start_check(FirstCheck::Levels, cx);
             return;
         }
         check.set_level(self.settings.level_db);
         if let Err(error) = check.poll() {
             self.stop_check(cx);
             self.set_error(Some(error), cx);
+        } else if let Some(cable) = check.take_cable() {
+            self.cable = Some((cable_key(&check.request), cable));
         }
         cx.notify();
+    }
+
+    /// Tests the cable of the loopback, or stops the test.
+    fn test_cable(&mut self, cx: &mut Context<Self>) {
+        let range = self.settings.cable_range();
+        let Some(check) = &mut self.check else {
+            cx.emit(SetupEvent::Check(FirstCheck::Cable));
+            return;
+        };
+        if check.is_testing_cable() {
+            check.stop_playing();
+        } else {
+            // the result of the last test doesn't count anymore
+            self.cable = None;
+            self.error = check.test_cable(range).err();
+        }
+        cx.notify();
+    }
+
+    /// The button that tests the cable of the loopback, and what it found.
+    fn render_cable(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let testing = self.check.as_ref().is_some_and(Check::is_testing_cable);
+        let key = cable_key(&self.settings.check_request());
+        let found = self
+            .cable
+            .as_ref()
+            .filter(|(tested, _)| *tested == key)
+            .map(|(_, cable)| *cable);
+        let (text, color): (SharedString, Hsla) = if testing {
+            ("Testing…".into(), palette::text_muted(cx))
+        } else {
+            match found {
+                None => ("Not tested".into(), palette::text_placeholder(cx)),
+                Some(Cable::Ok { latency_ms }) => (
+                    format!("Cable OK, latency {latency_ms:.1} ms").into(),
+                    palette::success(cx),
+                ),
+                Some(Cable::NoSignal) => (
+                    "No signal: check the cable and channels".into(),
+                    palette::warning(cx),
+                ),
+                Some(Cable::Clipping) => {
+                    ("Clipping: lower the input gain".into(), palette::error(cx))
+                }
+            }
+        };
+        h_flex()
+            .gap_2()
+            .child(
+                Button::new("test-cable")
+                    .outline()
+                    .xsmall()
+                    .flex_shrink_0()
+                    .icon(if testing {
+                        IconName::Square
+                    } else {
+                        IconName::Play
+                    })
+                    .label(if testing { "Stop" } else { "Test cable" })
+                    // a sound on a speaker by mistake
+                    .disabled(self.settings.loopback_problem().is_some())
+                    .on_click(cx.listener(|this, _, _, cx| this.test_cable(cx))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(color)
+                    .child(text),
+            )
     }
 
     /// Plays the test sound on `output`, or stops it there.
     fn play(&mut self, output: u16, cx: &mut Context<Self>) {
         let sound = self.settings.test_sound();
         let Some(check) = &mut self.check else {
-            cx.emit(SetupEvent::Check(Some(output)));
+            cx.emit(SetupEvent::Check(FirstCheck::Play(output)));
             return;
         };
         if check.playing() == Some(output) {
@@ -654,7 +755,7 @@ impl Setup {
                         if this.check.is_some() {
                             this.stop_check(cx);
                         } else {
-                            cx.emit(SetupEvent::Check(None));
+                            cx.emit(SetupEvent::Check(FirstCheck::Levels));
                         }
                     })),
             )
@@ -795,6 +896,7 @@ impl Setup {
         let prefix = if outputs { "output" } else { "input" };
         let edited = self.edited[usize::from(!outputs)];
         let playing = self.check.as_ref().and_then(Check::playing);
+        let loopback = self.settings.loopback.map(|l| l.output);
         v_flex()
             .gap_1()
             .children(
@@ -845,7 +947,8 @@ impl Setup {
                                     cx,
                                 ))
                             })
-                            .when(outputs, |this| {
+                            // the loopback has a test of its own
+                            .when(outputs && loopback != Some(index as u16), |this| {
                                 let output = index as u16;
                                 let playing = playing == Some(output);
                                 this.child(
@@ -896,23 +999,8 @@ impl Setup {
                     "Output",
                     Select::new(&self.loopback_output).small(),
                 ))
-                .child(row(
-                    cx,
-                    "Input",
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Select::new(&self.loopback_input).small()),
-                        )
-                        .children(
-                            self.settings
-                                .loopback
-                                .and_then(|l| self.render_meter(l.input, cx)),
-                        ),
-                ))
+                .child(row(cx, "Input", Select::new(&self.loopback_input).small()))
+                .child(self.render_cable(cx))
                 .child(hint(
                     cx,
                     "Connect no speaker to this output, switch phantom power off on this input, \
@@ -1311,6 +1399,11 @@ fn loopback_info(cx: &App) -> impl IntoElement {
             (
                 "Output and input",
                 "The two ends of the cable. They can't be a speaker or microphone too.",
+            ),
+            (
+                "Test cable",
+                "Plays a short sweep on this output only. OK means the measurement will find the \
+                 cable too.",
             ),
         ],
         cx,
