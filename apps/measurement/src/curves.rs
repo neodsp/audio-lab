@@ -183,15 +183,15 @@ fn group_delay_ms(re: &[f64], im: &[f64], bin_width: f64) -> Vec<f64> {
         .collect()
 }
 
-/// The impulse response over time in ms since the start of the recording, so the delays
-/// between speakers stay visible.
-pub fn impulse_points(impulse_response: &TimeSignal, start: usize) -> Vec<(f64, f64)> {
+/// The impulse response over time in ms, from `start` (in samples) on, so the delays between
+/// speakers stay visible.
+pub fn impulse_points(impulse_response: &TimeSignal, start: f64) -> Vec<(f64, f64)> {
     let ms_per_sample = 1000.0 / impulse_response.sample_rate();
     impulse_response
         .channel(0)
         .iter()
         .enumerate()
-        .map(|(i, &s)| ((start + i) as f64 * ms_per_sample, s))
+        .map(|(i, &s)| ((start + i as f64) * ms_per_sample, s))
         .collect()
 }
 

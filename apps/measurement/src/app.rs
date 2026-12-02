@@ -138,20 +138,21 @@ impl Tab {
                 "How far each frequency is shifted in its cycle, from -180° to +180°, once the \
                  time the sound took to reach the microphone is taken out. For sweeps, that is \
                  up to the time zero chosen in the setup: the peak of one speaker for all of \
-                 them, or each response's own peak. A flat line at 0° means all frequencies \
+                 them, each response's own peak, or the loopback. A flat line at 0° means all frequencies \
                  arrive together, at the time zero. The jumps at ±180° are only where the curve wraps round, not a change in the sound."
             }
             Tab::GroupDelay => {
                 "How much later each frequency arrives than the time zero, in ms: the slope of \
-                 the phase. For sweeps, the time zero is the peak of the speaker chosen in the \
-                 setup, or each response's own peak. A flat line means all frequencies arrive \
+                 the phase. For sweeps, the time zero is chosen in the setup: the peak of one \
+                 speaker, each response's own peak, or the loopback. A flat line means all frequencies arrive \
                  together. \
                  The bass usually comes later, from the speaker, a subwoofer or the room. Spikes \
                  at deep dips aren't real delays: there the sound cancels and the phase jumps."
             }
             Tab::Impulse => {
                 "What the microphone picks up when the speaker plays a single, very short click, \
-                 over the time since the recording started. The tall first peak is the direct \
+                 over the time since the recording started, or since the sound left the sound \
+                 card for sweeps with a loopback. The tall first peak is the direct \
                  sound, the smaller ones after it are reflections from walls, floor and ceiling, \
                  and then the reverb dies away."
             }
@@ -172,7 +173,8 @@ impl Tab {
                 "Use it to match speakers and subwoofers at the crossover: where both play, \
                  their phase should be close, else they partly cancel. That only works with \
                  curves that share a time zero: sweeps of one run at one mic, counted from the \
-                 same speaker, or live curves with the same delay. From its own peak each, the \
+                 same speaker, sweeps counted from the loopback with the same travel time, or \
+                 live curves with the same delay. From its own peak each, the \
                  delay between the speakers is missing. A speaker wired the wrong way round is \
                  180° off. Read it with the magnitude: where the level is low, the \
                  phase is mostly noise. Power and dB averages have no phase and aren't shown."
@@ -356,7 +358,7 @@ impl Measurement {
         self.name = short.into();
         self.impulse = Rc::new(impulse_points(
             &self.response.impulse_response,
-            self.response.start,
+            self.response.start_time(),
         ));
     }
 }
@@ -3944,11 +3946,17 @@ fn info_button(id: impl Into<ElementId>, info: Info, cx: &App) -> impl IntoEleme
 }
 
 /// Peak level, IR start and peak, shown in a measurement's menu. The times include the device
-/// latency.
+/// latency, unless a loopback told it.
 fn details(response: &Response) -> Vec<SharedString> {
     let sample_rate = response.impulse_response.sample_rate();
-    let ms = |samples: usize| samples as f64 / sample_rate * 1000.0;
-    let peak = response.start + measure::peak_index(&response.impulse_response);
+    let ms = |samples: f64| samples / sample_rate * 1000.0;
+    let start = response.start_time();
+    let peak = start + measure::peak_index(&response.impulse_response) as f64;
+    let note = if response.latency.is_some() {
+        "after the loopback"
+    } else {
+        "with latency"
+    };
     let mut lines = Vec::new();
     if response.coherence.is_some() {
         lines.push("Measured live, with pink noise".into());
@@ -3960,9 +3968,12 @@ fn details(response: &Response) -> Vec<SharedString> {
     // power and dB averages have no impulse response of their own
     if response.origin.has_phase() {
         if response.coherence.is_none() {
-            lines.push(format!("IR start: {:.2} ms (with latency)", ms(response.start)).into());
+            lines.push(format!("IR start: {:.2} ms ({note})", ms(start)).into());
         }
-        lines.push(format!("IR peak: {:.2} ms (with latency)", ms(peak)).into());
+        lines.push(format!("IR peak: {:.2} ms ({note})", ms(peak)).into());
+        if let Some(latency) = response.latency {
+            lines.push(format!("Device latency: {:.2} ms", ms(latency as f64)).into());
+        }
     }
     if let Some(broadband) = response
         .room

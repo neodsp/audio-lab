@@ -353,6 +353,7 @@ pub fn analyze(recording: Recording) -> Result<Analysis, String> {
             origin: Origin::Measured,
             impulse_response,
             start: 0,
+            latency: None,
             frequency_response,
             delay: delay_ms / 1000.0 * sample_rate,
             coherence: Some(coherence),
