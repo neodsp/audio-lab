@@ -80,7 +80,3 @@ required-features = ["plot"]
 
 [package.metadata.docs.rs]
 all-features = true
-
-[workspace]
-# the measurement app, written with GPUI
-members = ["apps/measurement"]
