@@ -722,8 +722,9 @@ dependencies = [
 
 [[package]]
 name = "audio-host"
-version = "0.2.0"
-source = "git+https://github.com/neodsp/audio-host?branch=fix%2Fpipewire-devices#d04d5080ea202af5bbda82ff20fedf7eaa2d1d42"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "390ed7fc565c99a9680dad26b952270be7cbdad7f7f15ed2476d688ed9c36417"
 dependencies = [
  "audio-blocks",
  "cpal",
@@ -877,7 +878,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools 0.11.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "regex",
