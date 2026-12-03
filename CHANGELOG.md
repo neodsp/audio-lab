@@ -65,6 +65,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `signal::playback` opens all channels of a device that can't open fewer, as with PipeWire.
+- `signal::playback` needs audio-host 0.2.1, which no longer opens the monitor of an output when
+  an input of the same name is asked for (PipeWire).
 - Frequency plots on a log axis draw magnitudes at points evenly spaced on the axis, with an
   interpolation that doesn't overshoot, so the low end looks as smooth as the top. They start
   zoomed to the data instead of adding margins.
