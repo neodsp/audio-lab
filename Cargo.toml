@@ -27,7 +27,7 @@ thiserror = "2"
 audio-file = { version = "0.5", default-features = false, features = [
   "all-codecs",
 ], optional = true }
-audio-host = { version = "0.2", default-features = false, features = ["cpal"], optional = true }
+audio-host = { version = "0.2.1", default-features = false, features = ["cpal"], optional = true }
 ndarray-npy = { version = "0.10", features = ["num-complex-0_4"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 
@@ -84,7 +84,3 @@ all-features = true
 [workspace]
 # the measurement app, written with GPUI
 members = ["apps/measurement"]
-
-# until a release of audio-host has https://github.com/neodsp/audio-host/pull/6
-[patch.crates-io]
-audio-host = { git = "https://github.com/neodsp/audio-host", branch = "fix/pipewire-devices" }

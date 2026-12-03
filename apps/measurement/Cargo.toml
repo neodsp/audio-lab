@@ -7,7 +7,7 @@ publish = false
 version = "0.1.0"
 
 [dependencies]
-audio-host = { version = "0.2.0", default-features = false, features = ["cpal"] }
+audio-host = { version = "0.2.1", default-features = false, features = ["cpal"] }
 audio-lab = { path = "../..", default-features = false, features = [
   "audio-file",
   "numpy",
@@ -22,4 +22,4 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 
 # PipeWire if it runs, else ALSA; needs libpipewire-0.3-dev and libclang-dev to build
 [target.'cfg(target_os = "linux")'.dependencies]
-audio-host = { version = "0.2.0", default-features = false, features = ["cpal-pipewire"] }
+audio-host = { version = "0.2.1", default-features = false, features = ["cpal-pipewire"] }
