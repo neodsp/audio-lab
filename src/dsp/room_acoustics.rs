@@ -175,6 +175,11 @@ impl EnergyDecay {
 /// in the last [`noise_floor_fraction`](EnergyDecayConfig::noise_floor_fraction) of the
 /// impulse response, even if it is still part of the decay (e.g. a synthetic impulse
 /// response), so make it long enough for the decay to reach the floor.
+///
+/// Two things spoil that noise: the end of an untrimmed [`deconvolve`](crate::dsp::deconvolve)
+/// result, which holds what comes before time zero (use
+/// [`with_response_len`](crate::dsp::DeconvolutionConfig::with_response_len)), and the fade of
+/// [`window_and_trim`](crate::dsp::window_and_trim), which also shortens the decay itself.
 pub fn energy_decay_curve(
     impulse_response: &TimeSignal,
     config: &EnergyDecayConfig,
@@ -491,6 +496,11 @@ pub struct RoomParameters {
 ///
 /// Unlike the T20 and T30, the EDT, C50, C80 and D50 are always given, but are only as good as
 /// the dynamic range lets them be.
+///
+/// The end of the impulse response must hold the noise of the measurement. For one from
+/// [`deconvolve`](crate::dsp::deconvolve), set
+/// [`with_response_len`](crate::dsp::DeconvolutionConfig::with_response_len), and don't use
+/// [`window_and_trim`](crate::dsp::window_and_trim), see [`energy_decay_curve`].
 pub fn room_parameters(
     impulse_response: &TimeSignal,
     config: &RoomParametersConfig,
@@ -965,6 +975,34 @@ pub(crate) mod tests {
             expected_definition(t60, 0.05),
             epsilon = 0.02
         );
+    }
+
+    #[test]
+    fn parameters_of_a_deconvolved_sweep() {
+        use crate::dsp::{ConvolveMode, DeconvolutionConfig, convolve, deconvolve, trim_samples};
+        use crate::signal::{SweepConfig, generate_sweep};
+
+        let t60 = 0.5;
+        let tail = SAMPLE_RATE as usize;
+        let sweep = generate_sweep(1 << 17, 20.0..20_000.0, SweepConfig::default()).unwrap();
+        let mut room = decaying_noise(t60, 1.5, None, 1);
+        // The direct sound. Its ringing before time zero is what ends up at the end of the
+        // full response.
+        room.time_data_mut()[[0, 0]] = 30.0;
+        let recording = convolve(&sweep, &room, ConvolveMode::Full).unwrap();
+        let recording =
+            trim_samples(&recording, 0, (sweep.num_time_steps() + tail) as i64).unwrap();
+
+        let config = DeconvolutionConfig::default()
+            .with_frequency_range(20.0..20_000.0)
+            .with_response_len(tail);
+        let ir = deconvolve(&recording, &sweep, &config).unwrap();
+        let parameters = &room_parameters(&ir, &RoomParametersConfig::default()).unwrap()[0];
+
+        // The recording is noise-free, so nothing should limit the dynamic range.
+        assert!(parameters.dynamic_range_db > 60.0);
+        assert_decay_time(parameters.t20, t60, 0.02);
+        assert_decay_time(parameters.t30, t60, 0.02);
     }
 
     #[test]
