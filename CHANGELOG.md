@@ -37,6 +37,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   T20 and T30, early decay time, clarity C50 and C80 and definition D50. T20 and T30 are only
   given if the dynamic range allows them. `dsp::room_parameters_in_bands` gives them per
   octave or third-octave band of an `OctaveBands`.
+- `dsp::DeconvolutionConfig::with_response_len` keeps only the start of the impulse response.
+  The end of the full result holds what comes before time zero, which `dsp::room_parameters`
+  would take for the noise floor: T20 came out too short and T30 was missing.
+- Example `room_acoustics`: from a sweep recording to the ISO 3382-1 parameters per octave band
+  and the energy decay curve.
 - `FractionalOctaveSmoothingMode::Complex`: smooths the real and imaginary parts, so the phase
   is smoothed too.
 - `signal::audio_blocks`: re-export of `audio-blocks`, whose block types `Sequence` processes.

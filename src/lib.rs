@@ -117,7 +117,8 @@
 //!
 //! Play a sweep on a speaker, record it with a microphone and deconvolve. Several speakers and
 //! mics work the same way, see `examples/measure_impulse_response.rs`. For live measurements with
-//! noise, see `examples/live_noise.rs`.
+//! noise, see `examples/live_noise.rs`. For reverberation times and clarity from an impulse
+//! response, see `examples/room_acoustics.rs`.
 //!
 //! ```rust,no_run
 //! use audio_lab::signal::measure::{SequenceConfig, Step};

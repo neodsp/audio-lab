@@ -1,6 +1,6 @@
 use std::{f64::consts::PI, ops::Range};
 
-use ndarray::Array1;
+use ndarray::{Array1, s};
 use thiserror::Error;
 
 use crate::signal::{FreqSignal, SignalError, TimeSignal};
@@ -27,6 +27,8 @@ pub enum DeconvolutionError {
         "invalid frequency range: {start} Hz to {end} Hz (must satisfy 0 <= start < end <= {nyquist} Hz)"
     )]
     InvalidFrequencyRange { start: f64, end: f64, nyquist: f64 },
+    #[error("response length must be between 1 and the fft length ({fft_len}), got {response_len}")]
+    InvalidResponseLength { response_len: usize, fft_len: usize },
     #[error("signals must not be empty")]
     EmptySignal,
     #[error(transparent)]
@@ -36,6 +38,7 @@ pub enum DeconvolutionError {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeconvolutionConfig {
     fft_len: Option<usize>,
+    response_len: Option<usize>,
     regularized_band: Option<Range<f64>>,
     regularization_outside_band: f64,
     regularization_inside_band: f64,
@@ -45,6 +48,7 @@ impl Default for DeconvolutionConfig {
     fn default() -> Self {
         Self {
             fft_len: None,
+            response_len: None,
             regularized_band: None,
             regularization_outside_band: 1.0,
             regularization_inside_band: 10_f64.powf(-200.0 / 20.0),
@@ -55,6 +59,16 @@ impl Default for DeconvolutionConfig {
 impl DeconvolutionConfig {
     pub fn with_fft_len(mut self, fft_len: usize) -> Self {
         self.fft_len = Some(fft_len);
+        self
+    }
+
+    /// Keeps only the first `response_len` samples of the result. By default it is as long as
+    /// the FFT, and its end holds what comes before time zero, see [`deconvolve`].
+    ///
+    /// For a sweep measurement, use the length of the tail recorded after the sweep: later
+    /// parts of the response to the end of the sweep were not recorded.
+    pub fn with_response_len(mut self, response_len: usize) -> Self {
+        self.response_len = Some(response_len);
         self
     }
 
@@ -74,6 +88,15 @@ impl DeconvolutionConfig {
     }
 }
 
+/// The impulse response of a system from its output and its input, e.g. a recorded sweep and
+/// the sweep that was played: `H = Y·X* / (|X|² + ε)` per frequency bin.
+///
+/// The result is circular: what comes before time zero wraps around to its end. That is the
+/// ringing before the peak, as the excitation doesn't cover all frequencies, and with an
+/// exponential sweep the harmonic distortion. The end is therefore not the noise floor of the
+/// measurement. Drop it with [`with_response_len`](DeconvolutionConfig::with_response_len)
+/// before anything that measures the noise there, such as
+/// [`room_parameters`](crate::dsp::room_parameters).
 pub fn deconvolve(
     system_output: &TimeSignal,
     system_input: &TimeSignal,
@@ -108,6 +131,14 @@ pub fn deconvolve(
         });
     }
 
+    let response_len = config.response_len.unwrap_or(fft_len);
+    if response_len == 0 || response_len > fft_len {
+        return Err(DeconvolutionError::InvalidResponseLength {
+            response_len,
+            fft_len,
+        });
+    }
+
     let padded_output = pad_zeros(system_output, fft_len - output_len, PadMode::After)?;
     let padded_input = pad_zeros(system_input, fft_len - input_len, PadMode::After)?;
 
@@ -128,7 +159,17 @@ pub fn deconvolve(
         out_channel.assign(&(&output_channel * &inverse_channel));
     }
 
-    Ok(response_freq.into_time())
+    let response = response_freq.into_time();
+    if response_len == fft_len {
+        return Ok(response);
+    }
+    Ok(TimeSignal::new(
+        response
+            .time_data()
+            .slice(s![.., ..response_len])
+            .to_owned(),
+        response.sample_rate(),
+    )?)
 }
 
 fn regularized_spectrum_inversion(
@@ -326,6 +367,32 @@ mod tests {
                 input_len: 8
             })
         ));
+    }
+
+    #[test]
+    fn response_len_keeps_the_start_of_the_response() {
+        let input = TimeSignal::new(arr2(&[[1.0, 0.5, 0.0, 0.0]]), 48_000.0).unwrap();
+        let output = TimeSignal::new(arr2(&[[0.5, -0.25, 0.125, 0.3]]), 48_000.0).unwrap();
+        let config = DeconvolutionConfig::default();
+
+        let full = deconvolve(&output, &input, &config).unwrap();
+        let short = deconvolve(&output, &input, &config.with_response_len(2)).unwrap();
+
+        assert_eq!(short.num_time_steps(), 2);
+        assert_eq!(short.channel(0), full.channel(0).slice(s![..2]));
+    }
+
+    #[test]
+    fn deconvolve_rejects_invalid_response_lengths() {
+        let signal = TimeSignal::zeros(1, 16, 48_000.0).unwrap();
+        for len in [0, 17] {
+            let config = DeconvolutionConfig::default().with_response_len(len);
+            assert!(matches!(
+                deconvolve(&signal, &signal, &config),
+                Err(DeconvolutionError::InvalidResponseLength { response_len, fft_len: 16 })
+                    if response_len == len
+            ));
+        }
     }
 
     #[test]

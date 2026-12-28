@@ -71,6 +71,10 @@ name = "octave_filter_bank"
 required-features = ["plot"]
 
 [[example]]
+name = "room_acoustics"
+required-features = ["plot"]
+
+[[example]]
 name = "show_test_signals"
 required-features = ["plot"]
 
